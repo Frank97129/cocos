@@ -1,0 +1,22 @@
+cmake_policy(SET CMP0057 NEW)
+function(configure_sdk_jni)
+    get_target_property(sources cocos_jni SOURCES)
+    set(helper "${COCOS_X_PATH}/cocos/platform/java/jni/JniHelper.cpp")
+    if(NOT helper IN_LIST sources)
+        message(FATAL_ERROR "Creator JNI source layout changed")
+    endif()
+    file(READ "${helper}" original)
+    string(REPLACE "pthread_key_create(&g_key, cbDetachCurrentThread);"
+        "static pthread_once_t keyOnce = PTHREAD_ONCE_INIT;\n    pthread_once(&keyOnce, [] { pthread_key_create(&g_key, cbDetachCurrentThread); });"
+        updated "${original}")
+    if(updated STREQUAL original)
+        message(FATAL_ERROR "Check the Creator JNI thread key initialization")
+    endif()
+    set(generated "${CMAKE_CURRENT_BINARY_DIR}/JniHelper.cpp")
+    file(CONFIGURE OUTPUT "${generated}" CONTENT "${updated}" @ONLY)
+    list(REMOVE_ITEM sources "${helper}")
+    list(APPEND sources "${generated}")
+    set_property(TARGET cocos_jni PROPERTY SOURCES "${sources}")
+endfunction()
+
+cmake_language(DEFER CALL configure_sdk_jni)

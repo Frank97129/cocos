@@ -1,0 +1,12 @@
+{
+  "__version__": "1.3.9",
+  "common": {
+    "startScene": "74a19480-758d-45b0-843f-3f79ebff6330",
+    "scenes": [
+      {
+        "url": "db://assets/scenes/Bootstrap.scene",
+        "uuid": "74a19480-758d-45b0-843f-3f79ebff6330"
+      }
+    ]
+  }
+}

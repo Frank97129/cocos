@@ -1,0 +1,11 @@
+# The engine resolves these classes and methods by name over JNI.
+-keep class com.cocos.lib.** { *; }
+-keep class com.google.androidgamesdk.** { *; }
+-keep class com.google.android.games.paddleboat.** { *; }
+-keepnames class org.cocos2dx.okhttp3.internal.publicsuffix.PublicSuffixDatabase
+-dontwarn org.conscrypt.Conscrypt**
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn javax.annotation.Nullable
+-dontwarn javax.annotation.Nonnull
+-dontwarn javax.annotation.ParametersAreNonnullByDefault
+-dontwarn javax.annotation.meta.**

@@ -1,0 +1,118 @@
+import java.util.zip.ZipFile
+
+plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
+}
+
+val engine = file(providers.gradleProperty("cocosNative")
+    .orElse("D:/CocosEditor/Creator/3.8.7/resources/resources/3d/engine/native").get())
+val platform = engine.resolve("cocos/platform/android")
+val bootstrap = rootProject.file("creator/build/android/data")
+val library = file("engine-libs/arm64-v8a/libcocos.so")
+val engineSources = layout.buildDirectory.dir("creator-android")
+
+val prepareEngine by tasks.registering(Sync::class) {
+    inputs.file(project.buildFile)
+    into(engineSources)
+    filteringCharset = "UTF-8"
+    from(platform.resolve("java/src")) {
+        into("java")
+        filesMatching("**/CocosActivity.java") {
+            filter { line: String -> line.replace(
+                "ApplicationInfo ai = getPackageManager().getApplicationInfo(getPackageName(),",
+                "ActivityInfo ai = getPackageManager().getActivityInfo(getComponentName(),"
+            ) }
+        }
+        filesMatching("**/CocosLocalStorage.java") {
+            filter { line: String -> line.replace("c.getColumnIndex(", "c.getColumnIndexOrThrow(")
+                .replace("Cursor c = mDatabase.rawQuery(sql, new String[]{key});",
+                    "try (Cursor c = mDatabase.rawQuery(sql, new String[]{key})) {")
+                .replace("Cursor c = mDatabase.rawQuery(sql, null);", "try (Cursor c = mDatabase.rawQuery(sql, null)) {")
+                .replace("c.close();", "}") }
+        }
+        filesMatching("**/CocosHelper.java") {
+            filter { line: String ->
+                if (line.contains("sVibrateService.vibrate((long)")) ""
+                else line.replace("if (sVibrateService != null",
+                    "if (GlobalObject.getContext().checkSelfPermission(android.Manifest.permission.VIBRATE) == android.content.pm.PackageManager.PERMISSION_GRANTED && sVibrateService != null")
+            }
+        }
+        filesMatching("**/CocosEditBoxActivity.java") {
+            filter { line: String -> line.replace("R.string.", "R.string.cocos_sdk_") }
+        }
+    }
+    from(platform.resolve("libcocos2dx/src/main/res")) {
+        into("res")
+        filesMatching("**/strings.xml") {
+            filter { line: String -> line.replace("<string name=\"", "<string name=\"cocos_sdk_")
+                .replace(" translatable=\"false\"", "") }
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(prepareEngine) }
+
+android {
+    // Creator's Android bridge uses R and BuildConfig in this package.
+    namespace = "com.cocos.lib"
+    compileSdk = 36
+    ndkVersion = "27.0.12077973"
+
+    defaultConfig {
+        minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
+    }
+
+    buildFeatures { buildConfig = true }
+
+    sourceSets["main"].apply {
+        java.srcDir(engineSources.map { it.dir("java") })
+        res.srcDir(engineSources.map { it.dir("res") })
+        assets.srcDir(bootstrap)
+        jniLibs.srcDir("engine-libs")
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+kotlin { jvmToolchain(17) }
+
+dependencies {
+    implementation(fileTree(platform.resolve("java/libs")) { include("*.jar") })
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
+tasks.withType<com.android.build.gradle.tasks.BundleAar>().configureEach {
+    doFirst {
+        check(library.isFile && bootstrap.resolve("main.js").isFile &&
+            bootstrap.resolve("assets/main/index.js").readText().contains("OPEN_GAME")) {
+            "Export the Creator Bootstrap and run tools/build-native.ps1 before packaging"
+        }
+    }
+}
+
+tasks.register<Copy>("deliver") {
+    dependsOn("assembleRelease", "testReleaseUnitTest", "lintRelease")
+    val archive = layout.buildDirectory.file("outputs/aar/sdk-release.aar")
+    from(archive)
+    into(rootProject.file("release"))
+    rename { "cocos-sdk.aar" }
+    doFirst {
+        ZipFile(archive.get().asFile).use { aar ->
+            val required = listOf("classes.jar", "AndroidManifest.xml", "proguard.txt",
+                "jni/arm64-v8a/libcocos.so", "res/values/values.xml", "libs/game-sdk.jar",
+                "libs/com.android.vending.expansion.zipfile.jar", "libs/okhttp-3.12.14.jar", "libs/okio-1.15.0.jar")
+            for (path in required) check((aar.getEntry(path)?.size ?: 0) > 0) { "Missing $path" }
+            for (asset in bootstrap.walkTopDown().filter { it.isFile }) {
+                val path = "assets/" + asset.relativeTo(bootstrap).invariantSeparatorsPath
+                val entry = checkNotNull(aar.getEntry(path)) { "Missing $path" }
+                aar.getInputStream(entry).use { check(it.readBytes().contentEquals(asset.readBytes())) { "Stale $path" } }
+            }
+        }
+    }
+}

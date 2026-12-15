@@ -1,0 +1,20 @@
+{
+  "platform": "android",
+  "buildPath": "project://build",
+  "outputName": "android",
+  "debug": false,
+  "startScene": "74a19480-758d-45b0-843f-3f79ebff6330",
+  "scenes": [
+    { "url": "db://assets/scenes/Bootstrap.scene", "uuid": "74a19480-758d-45b0-843f-3f79ebff6330" }
+  ],
+  "packages": {
+    "android": {
+      "packageName": "com.cocos.sdk.bootstrap",
+      "appABIs": ["arm64-v8a"],
+      "swappy": false,
+      "sdkPath": "D:/Android/sdk",
+      "ndkPath": "D:/Android/sdk/ndk/27.0.12077973",
+      "javaHome": "D:/jdk17"
+    }
+  }
+}

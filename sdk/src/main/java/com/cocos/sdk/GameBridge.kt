@@ -6,6 +6,7 @@ import java.io.File
 enum class Phase { DOWNLOAD, LOAD }
 
 interface GameListener {
+    fun onStateChanged(state: GameState) {}
     fun onProgress(game: Game, phase: Phase, percent: Int) {}
     fun onReady(game: Game) {}
     fun onEvent(game: Game, name: String, data: Any?) {}

@@ -1,8 +1,8 @@
 # Cocos Android 游戏加载 SDK
 
-`io.github.frank97129:cocos-sdk:1.2.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+`io.github.frank97129:cocos-sdk:1.3.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-直播间通过 `CocosSdk.openIn(host, container, config, listener)` 把当前游戏嵌入指定的 `FrameLayout`。房内切换调用 `CocosSdk.switchGame(next, listener)`，离房调用 `CocosSdk.close(listener)`。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。原有 `open` 全屏入口仍可用。两种模式共享一个游戏会话。
+直播间通过 `CocosSdk.createSession(activity, gameContainer, listener)` 创建内嵌会话，调用 `session.open(config)` 打开或切换游戏。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。
 
 **接入前确认**　当前 AAR 只内置 Bootstrap 和默认引擎模块。远端仅接收与它匹配的纯资源 Asset Bundle。带自定义脚本的游戏需要先把组件编进启动工程并重建 AAR。独立游戏的完整 `data`、Web 构建、JS/JSB 补丁、APK 或 ZIP 无法直接加载。
 
@@ -26,7 +26,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.2.0")
+    implementation("io.github.frank97129:cocos-sdk:1.3.0")
 }
 ```
 
@@ -47,9 +47,11 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
 }
 ```
 
-无游戏时可返回 `{"game":null}`。上下滑动时只处理已选中的页面，预加载出来的相邻页面不要调用 `openIn`。每次进入房间创建独立的 listener，切到无游戏房间也要关闭旧会话。不要等 ViewPager2 回收 Fragment 才关闭。
+无游戏时可返回 `{"game":null}`。只处理当前选中的房间。进房和 IM 更新都先核对房间 ID，避免旧房的网络响应被当成新房的配置。
 
-在直播间布局中预留一个专用 `FrameLayout`，例如
+### VoiceView 创建后再打开
+
+在游戏区域放一个专用的 `FrameLayout`。容器需要有实际宽高，初始为 GONE 时，收到游戏配置后由宿主设置为可见。
 
 ```xml
 <FrameLayout
@@ -59,53 +61,64 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
     android:layout_gravity="bottom" />
 ```
 
-以下 Kotlin 片段在前台 Activity 的容器上屏后调用。示例中的 `gameJson` 为宿主取得的当前游戏对象。Fragment 使用 `requireActivity()` 和自己的容器。请替换示例域名。
+以下片段放在宿主 Activity 中。每次进房只创建一个 GameSession，Activity 可以复用同一个 GameListener。示例域名需替换。
 
 ```kotlin
+import android.widget.FrameLayout
 import com.cocos.sdk.*
 
-val listener = object : GameListener {
+private var session: GameSession? = null
+
+private val listener = object : GameListener {
+    override fun onReady(game: Game) {
+        session?.send("language", "zh-CN")
+    }
     override fun onManifestError(config: GameConfig, error: GameException) {
-        android.util.Log.e("Cocos", "清单失败 ${error.code}", error)
+        android.util.Log.e("Cocos", "启动失败 ${error.code}", error)
     }
     override fun onError(game: Game, error: Throwable) {
-        android.util.Log.e("Cocos", "游戏失败 ${game.id}", error)
+        android.util.Log.e("Cocos", game.id, error)
     }
-    override fun onProgress(game: Game, phase: Phase, percent: Int) {}
-    override fun onReady(game: Game) {
-        CocosSdk.send("language", "zh-CN")
-    }
-    override fun onEvent(game: Game, name: String, data: Any?) {}
-    override fun onClosed() {}
 }
 
-val current = GameConfig(
-    gameId = gameJson.getString("id"),
-    manifestUrl = gameJson.getString("url")
-)
-val accepted = CocosSdk.openIn(this, gameContainer, current, listener)
-if (accepted) CocosSdk.setMuted(true)
+// 当前房间首次拿到游戏容器及配置时调用
+private fun openGame(gameContainer: FrameLayout, id: String, url: String) {
+    val current = session ?: CocosSdk.createSession(this, gameContainer, listener)
+        .also { session = it }
+    gameContainer.visibility = android.view.View.VISIBLE
+    current.open(GameConfig(gameId = id, manifestUrl = url))
+}
+
+// 离房、切换房间或销毁页面时调用
+private fun leaveRoom() {
+    session?.release()
+    session = null
+}
 ```
 
-在同一个房间收到换游戏的通知时，复用当前容器和监听器。成功后 `onReady` 指向新游戏。普通切换失败会保留原场景，宿主可通过 `getCurrentGame()` 确认当前游戏。
+`createSession` 只创建会话。**`session.open(config)` 表示在当前容器里显示 config 指定的游戏**，不会打开新页面。首次打开会异步读取清单、校验缓存、补齐资源并加载场景。返回 true 表示已受理，等 `onReady` 后再发送业务消息。
 
-```kotlin
-val next = GameConfig("puzzle", "https://cdn.example.com/games/game-puzzle.json")
-val switching = CocosSdk.switchGame(next, listener)
-```
+| 情况 | 调用 |
+| --- | --- |
+| 同一房间切换游戏 | `session?.open(nextConfig)` 或 `session?.switchGame(nextConfig)`，二者等效 |
+| 同一个配置反复下发 | 自动去重。需要强制重读相同地址的清单时，先 close 再 open |
+| 只关闭游戏，暂时留在房内 | `session?.close()`，可再次 open |
+| VoiceView 在本房间重建 | `session?.bind(newContainer)`，旧容器可以调用 `session?.unbind(oldContainer)` |
+| 切换到任意其他房间，包括无游戏房 | 先调用上面的 `leaveRoom()`，旧会话永久失效 |
+| 接收事件、查看状态 | `listener.onEvent`、`listener.onStateChanged`、`session?.state`、`session?.currentGame` |
+| 提前设置静音 | `session?.setMuted(true)`，场景就绪后发出 setMuted 事件，需游戏组件配合 |
 
-离开此房间、游戏入口被关闭或 `onDestroyView` 时执行
+**容器晚于配置到达时**，也可以先 `CocosSdk.createSession(this, listener)`，然后调 `session.open(config)`，最后在 VoiceView 创建时调 `session.bind(gameContainer)`。未绑定、未挂载、不可见或宽高为零时处于 WAITING_FOR_CONTAINER，不启动下载或引擎。不要等 onReady 才显示容器。首次挂载需使用 Activity 的硬件加速窗口，窗口不匹配会通过 onManifestError 报告 CONTAINER。
 
-```kotlin
-CocosSdk.close(listener)
-```
+- 在主线程创建和操作会话。新选择会替换旧清单请求或下载。若引擎正切换场景，SDK 仅保留最后一次选择，当前切换结束后处理。普通切换失败保留原场景。同名包挂载版本冲突时，会话自动重开。
+- 已启动的容器临时隐藏时暂停，重新显示时恢复。容器从窗口移除后释放本次渲染，重新挂载或绑定新容器时加载最后选择。离房请显式 release，避免重新挂载时恢复旧游戏。release 会静默取消等待、移除监听并清空回调。已打开或等待中的会话在 Activity 销毁时自动释放。
+- 游戏就绪、进度、错误和业务消息通过 GameListener 通知。onStateChanged 合并主线程同一轮快速变化，只报告最新状态。当前端主动退出时，在 onClosed 中隐藏业务容器。
+- `session.send(name, data)` 支持 JSON 基本类型、JSONObject、JSONArray，消息不超过 65,536 个字符。游戏组件从 Bootstrap.ts 导入 `hostEvents`、`sendGameEvent`、`closeGame`，通过 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，禁用时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
+- 内嵌通过 TextureView 显示，不锁定方向、不申请音频焦点、不接管返回键。游戏需要适配容器，直播画面叠层和触摸需在真机验证。
 
-- 以上界面 API 在主线程调用。`openIn` 和 `switchGame` 返回是否受理，实际完成以 `onReady` 为准。`getState()` 返回 IDLE、RESOLVING、DOWNLOADING、LOADING、READY 或 CLOSING。
-- 用 `GameConfig` 调用 `openIn` 会替换同一 Activity 的旧内嵌会话，取消旧清单请求和下载，并屏蔽旧回调。切换房间时即便游戏 ID 相同，也应建立新会话。首次加载未就绪、正在切场景或正在关闭时，`switchGame` 返回 false。此时宿主可保留最后一次选择，等就绪后再切。已有活动游戏时，新请求可以替换仍在查清单或下载的切换请求。
-- `switchGame(next, listener)` 和 `close(listener)` 校验监听器实例，旧页面的迟到请求不会作用于新会话。`close(listener)` 静默解绑并关闭，适合离房。`detachListener(listener)` 仅解绑，之后要用全局 `close()` 结束会话。仅当前页面确实拥有活动游戏时才用无监听器的全局接口。
-- 普通 `close()` 或游戏侧 `closeGame()` 在会话释放后通知 `onClosed`。页面销毁、容器移除、静默关闭或已有新会话接管时不再通知旧页面。启动失败、加载超时会结束会话。同名包更换版本会回报 REOPEN_REQUIRED，此时用 `openIn` 重新打开该游戏。
-- 游戏通过 TextureView 在容器底层显示，窗口需要硬件加速。容器隐藏或宿主暂停时游戏暂停，恢复可见后继续。内嵌不跳转 Activity、不锁方向、不申请音频焦点、不接管返回键。游戏适配容器宽高比，视频叠层和触摸需在真实直播间验证。
-- `setMuted(true)` 通过 HOST_EVENT 发送 `setMuted` 布尔值，支持打开后提前指定，房内切换成功后自动重发。游戏组件负责处理各音源，SDK 不调节系统音量。`send(name, data)` 在就绪后调用，支持 JSON 基本类型、JSONObject、JSONArray，消息不超过 65,536 个字符。游戏组件从 Bootstrap.ts 导入 `hostEvents`、`sendGameEvent`、`closeGame`，通过 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，禁用时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
+### 已使用 1.2.0 的项目
+
+原来的 `CocosSdk.openIn(activity, container, config, listener)`、`CocosSdk.switchGame(next, listener)`、`CocosSdk.close(listener)` 仍可使用，需要已挂载的容器和每次进房独立的监听器。使用 GameSession 后请在对应会话上操作，避免和全局接口混用。全屏入口仍为 `CocosSdk.open(activity, config, listener)`。
 
 ## 清单适配、预加载与缓存
 

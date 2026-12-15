@@ -57,6 +57,36 @@ class GameLoadTest {
         assertNull(usage.pending)
     }
 
+    @Test fun sessionCanReplaceInitialRequestBeforeEngineStart() {
+        val states = mutableListOf<GameState>()
+        val observer = object : SessionEvents, GameListener by owner {
+            override fun onStateChanged(state: GameState) { states.add(state) }
+        }
+        val current = GameLoad(observer, usage,
+            { _, complete -> manifests.add(complete); GameTask().also(tasks::add) },
+            { _, _, complete -> downloads.add(complete); GameTask().also(tasks::add) },
+            { events.add("launch") }, { name, _ -> events.add(name) }, {}, {})
+        current.load(config("old"))
+        assertTrue(current.switch(config("second"), observer))
+        assertTrue(tasks.first().cancelled)
+        manifests.first()(Result.success(game("old")))
+        assertTrue(downloads.isEmpty())
+        manifests.last()(Result.success(game("second")))
+        assertTrue(current.switch(config("latest"), observer))
+        assertTrue(tasks[2].cancelled)
+        downloads.first()(installed("second"))
+        assertTrue(events.isEmpty())
+        manifests.last()(Result.success(game("latest")))
+        downloads.last()(installed("latest"))
+        assertEquals(GameState.LOADING, states.last())
+        current.bridge.receive("READY", "{}")
+        current.bridge.receive("GAME_READY", """{"requestId":2}""")
+        assertEquals(listOf("launch", "OPEN_GAME", "latest"), events)
+        assertEquals(GameState.READY, states.last())
+        current.stop()
+        current.released()
+    }
+
     @Test fun newestSwitchCancelsEarlierLookupsAndDownloadsAndIgnoresLateCallbacks() {
         ready()
         load.load(config("old"))

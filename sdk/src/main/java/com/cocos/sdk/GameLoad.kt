@@ -14,7 +14,11 @@ internal class GameLoad(
     private val finish: () -> Unit
 ) {
     var state = GameState.IDLE
-        private set
+        private set(value) {
+            if (field == value) return
+            field = value
+            (bridge.listener as? SessionEvents)?.onStateChanged(value)
+        }
     private var task: GameTask? = null
     private var generation = 0L
     val bridge = GameBridge(listener, dispatch, ::sceneLoading, finish)
@@ -29,11 +33,11 @@ internal class GameLoad(
         progress(loading)
     }
 
-    private fun begin(): Boolean {
+    private fun begin(replaceInitial: Boolean = false): Boolean {
         when (state) {
-            GameState.CLOSING, GameState.LOADING -> return false
+            GameState.CLOSING, GameState.LOADING, GameState.RELEASED, GameState.WAITING_FOR_CONTAINER -> return false
             GameState.RESOLVING, GameState.DOWNLOADING -> {
-                if (bridge.active == null) return false
+                if (bridge.active == null && !replaceInitial) return false
                 task?.cancel()
                 bridge.cancelDownload()
                 usage.pending = null
@@ -44,8 +48,8 @@ internal class GameLoad(
         return true
     }
 
-    fun load(config: GameConfig): Boolean {
-        if (!begin()) return false
+    fun load(config: GameConfig, replaceInitial: Boolean = false): Boolean {
+        if (!begin(replaceInitial)) return false
         val request = generation
         state = GameState.RESOLVING
         task = resolve(config) { result ->
@@ -61,8 +65,8 @@ internal class GameLoad(
     }
 
     fun switch(config: GameConfig, owner: GameListener): Boolean {
-        if (bridge.listener !== owner || bridge.active == null) return false
-        return load(config)
+        if (bridge.listener !== owner || (bridge.active == null && owner !is SessionEvents)) return false
+        return load(config, replaceInitial = owner is SessionEvents)
     }
 
     fun load(game: Game): Boolean {

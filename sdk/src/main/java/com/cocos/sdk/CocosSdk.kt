@@ -19,14 +19,16 @@ object CocosSdk {
     @Volatile private var application: Application? = null
     @Volatile private var options = SdkOptions()
     private var session: Session? = null
+    private var selected: GameSession? = null
     private var pendingClose: GameListener? = null
-    private var generation = 0L
+    internal var generation = 0L
+        private set
 
     private fun ui() = check(Looper.myLooper() == Looper.getMainLooper()) { "Call on the Android main thread" }
 
     fun init(application: Application, options: SdkOptions = SdkOptions()) {
         ui()
-        check(session == null) { "Close the game before changing SDK options" }
+        check(session == null && selected == null) { "Close the game before changing SDK options" }
         this.options = options.copy(allowedHosts = options.allowedHosts.toSet())
         this.application = application
     }
@@ -106,6 +108,34 @@ object CocosSdk {
         }
     }
 
+    fun createSession(activity: Activity, listener: GameListener): GameSession =
+        createSession(activity, null, listener)
+
+    fun createSession(activity: Activity, container: FrameLayout?, listener: GameListener): GameSession {
+        ui()
+        check(!activity.isDestroyed && !activity.isFinishing) { "Activity is closing" }
+        return GameSession(activity, listener).also { if (container != null) it.bind(container) }
+    }
+
+    internal fun select(owner: GameSession, host: Activity): Boolean {
+        if (selected === owner) return true
+        if (selected?.belongsTo(host) == false) return false
+        session?.let {
+            if (it.host.get() !== host || it.endpoint !is EmbeddedGame || it.closing) return false
+        }
+        selected?.release()
+        session?.close(notify = false)
+        if (session != null) return false
+        pendingClose = null
+        generation++
+        selected = owner
+        return true
+    }
+
+    internal fun deselect(owner: GameSession) {
+        if (selected === owner) selected = null
+    }
+
     fun open(host: Activity, game: Game, listener: GameListener) =
         start(host, null, listener, false) { it.load(game) }
 
@@ -129,6 +159,12 @@ object CocosSdk {
         if (host.isFinishing || host.isDestroyed) return false
         if (container != null && (!container.isAttachedToWindow || !container.isHardwareAccelerated ||
                 container.windowToken != host.window.decorView.windowToken)) return false
+        if (listener !is SessionEvents) {
+            selected?.let { owner ->
+                if (!replace || !owner.belongsTo(host)) return false
+                owner.release()
+            }
+        }
         session?.let { old ->
             if (!replace || old.host.get() !== host || old.endpoint !is EmbeddedGame || old.closing) return false
             old.close(notify = false)
@@ -153,11 +189,13 @@ object CocosSdk {
 
     fun switchGame(game: Game): Boolean {
         ui()
+        if (selected != null) return false
         return session?.load?.load(game) ?: false
     }
 
     fun switchGame(config: GameConfig): Boolean {
         ui()
+        selected?.let { return it.switchGame(config) }
         return session?.load?.load(config) ?: false
     }
 
@@ -173,7 +211,7 @@ object CocosSdk {
 
     fun getState(): GameState {
         ui()
-        return session?.load?.state ?: GameState.IDLE
+        return selected?.state ?: session?.load?.state ?: GameState.IDLE
     }
 
     fun send(name: String, data: Any? = null): Boolean {
@@ -197,7 +235,7 @@ object CocosSdk {
 
     fun close() {
         ui()
-        session?.close()
+        selected?.close() ?: session?.close()
     }
 
     /** A previous page cannot tear down the next page's session. */
@@ -361,7 +399,7 @@ object CocosSdk {
         }
     }
 
-    private class HostObserver(
+    internal class HostObserver(
         private val app: Application,
         private val host: WeakReference<Activity>,
         private val destroyed: () -> Unit

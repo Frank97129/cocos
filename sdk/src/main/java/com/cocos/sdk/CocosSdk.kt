@@ -1,54 +1,60 @@
 package com.cocos.sdk
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.FrameLayout
 import java.io.File
 import java.lang.ref.WeakReference
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 object CocosSdk {
     private val main = Handler(Looper.getMainLooper())
-    private val worker = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue()) { action ->
-        Thread(action, "CocosSdk-IO")
-    }
+    private val io = SdkIo(main)
+    private val usage = CacheUsage()
+    @Volatile private var application: Application? = null
+    @Volatile private var options = SdkOptions()
     private var session: Session? = null
+    private var pendingClose: GameListener? = null
     private var generation = 0L
 
     private fun ui() = check(Looper.myLooper() == Looper.getMainLooper()) { "Call on the Android main thread" }
 
-    private fun store(context: Context) = BundleStore(File(context.applicationContext.filesDir, "cocos-sdk/v1"))
-
-    private fun <Value> submit(callback: (Result<Value>) -> Unit, operation: (GameTask) -> Value): GameTask {
-        val task = GameTask()
-        worker.execute {
-            if (task.cancelled) return@execute
-            val result = try {
-                Result.success(operation(task))
-            } catch (error: Exception) {
-                Result.failure(error)
-            } catch (error: LinkageError) {
-                Result.failure(error)
-            }
-            main.post { if (!task.cancelled) callback(result) }
-        }
-        return task
+    fun init(application: Application, options: SdkOptions = SdkOptions()) {
+        ui()
+        check(session == null) { "Close the game before changing SDK options" }
+        this.options = options.copy(allowedHosts = options.allowedHosts.toSet())
+        this.application = application
     }
+
+    private fun app() = checkNotNull(application) { "Call CocosSdk.init or use the Context overload" }
+
+    private fun store(context: Context) = BundleStore(
+        File(context.applicationContext.filesDir, "cocos-sdk/v1"), options = options, usage = usage
+    )
 
     fun listGames(
         context: Context,
         catalogUrl: String,
         cached: Boolean = false,
         callback: (Result<List<Game>>) -> Unit
+    ) = listGames(context, catalogUrl, null, cached, callback)
+
+    fun listGames(
+        context: Context,
+        catalogUrl: String,
+        parser: GameManifestParser?,
+        cached: Boolean = false,
+        callback: (Result<List<Game>>) -> Unit
     ): GameTask {
         val cache = store(context)
-        return submit(callback) { cache.list(catalogUrl, cached, it) }
+        return io.submit(GameErrorCode.MANIFEST, callback) { task, _ ->
+            cache.list(catalogUrl, cached, task, parser)
+        }
     }
 
     fun prepare(
@@ -58,56 +64,116 @@ object CocosSdk {
         callback: (Result<Unit>) -> Unit
     ): GameTask {
         val cache = store(context)
-        return submit(callback) { task ->
-            cache.prepare(game, task) { percent ->
-                main.post { if (!task.cancelled) onProgress(percent) }
-            }
+        return io.submit(GameErrorCode.RESOURCE, callback, onProgress) { task, report ->
+            cache.prepare(game, task, progress = report)
             Unit
         }
     }
+
+    fun preload(
+        config: GameConfig,
+        onProgress: (Int) -> Unit = {},
+        callback: (Result<Game>) -> Unit = {}
+    ) = preload(app(), config, onProgress, callback)
+
+    fun preload(
+        context: Context,
+        config: GameConfig,
+        onProgress: (Int) -> Unit = {},
+        callback: (Result<Game>) -> Unit = {}
+    ): GameTask {
+        val cache = store(context)
+        return io.submit(GameErrorCode.RESOURCE, callback, onProgress) { task, report ->
+            val game = try {
+                cache.resolve(config, task)
+            } catch (error: Exception) {
+                throw error.asGameError(GameErrorCode.MANIFEST)
+            }
+            cache.prepare(game, task, progress = report)
+            game
+        }
+    }
+
+    fun clearCache(callback: (Result<Unit>) -> Unit = {}) = clearCache(app(), callback)
 
     fun clearCache(context: Context, callback: (Result<Unit>) -> Unit): GameTask {
         ui()
         check(session == null) { "Close the game before clearing the cache" }
         val cache = store(context)
-        return submit(callback) { task ->
+        return io.submit(GameErrorCode.STORAGE, callback) { task, _ ->
             task.checkActive()
             cache.clear()
         }
     }
 
-    fun open(host: Activity, game: Game, listener: GameListener): Boolean {
-        return start(host, null, game, listener)
-    }
+    fun open(host: Activity, game: Game, listener: GameListener) =
+        start(host, null, listener, false) { it.load(game) }
 
-    fun openIn(host: Activity, container: FrameLayout, game: Game, listener: GameListener): Boolean {
-        return start(host, container, game, listener)
-    }
+    fun open(host: Activity, config: GameConfig, listener: GameListener) =
+        start(host, null, listener, false) { it.load(config) }
 
-    private fun start(host: Activity, container: FrameLayout?, game: Game, listener: GameListener): Boolean {
+    fun openIn(host: Activity, container: FrameLayout, game: Game, listener: GameListener) =
+        start(host, container, listener, false) { it.load(game) }
+
+    fun openIn(host: Activity, container: FrameLayout, config: GameConfig, listener: GameListener) =
+        start(host, container, listener, true) { it.load(config) }
+
+    private fun start(
+        host: Activity,
+        container: FrameLayout?,
+        listener: GameListener,
+        replace: Boolean,
+        load: (GameLoad) -> Boolean
+    ): Boolean {
         ui()
-        if (session != null || host.isFinishing || host.isDestroyed) return false
+        if (host.isFinishing || host.isDestroyed) return false
         if (container != null && (!container.isAttachedToWindow || !container.isHardwareAccelerated ||
                 container.windowToken != host.window.decorView.windowToken)) return false
+        session?.let { old ->
+            if (!replace || old.host.get() !== host || old.endpoint !is EmbeddedGame || old.closing) return false
+            old.close(notify = false)
+            if (session != null) return false
+        }
         val embedded = container?.let { EmbeddedGame(host) }
-        val next = Session(++generation, store(host), listener)
+        pendingClose = null
+        val next = Session(++generation, store(host), WeakReference(host), listener)
         session = next
         if (container != null && embedded != null) {
             next.endpoint = embedded
             try {
                 container.addView(embedded, 0, FrameLayout.LayoutParams(-1, -1))
             } catch (error: RuntimeException) {
-                next.close()
-                listener.onError(game, error)
+                next.close(notify = false)
+                options.log("Container rejected game view: " + error.javaClass.simpleName)
                 return false
             }
-        }
-        return next.load(game, WeakReference(host))
+        } else next.observeHost(host.application)
+        return !next.closing && load(next.load)
     }
 
     fun switchGame(game: Game): Boolean {
         ui()
-        return session?.load(game, null) ?: false
+        return session?.load?.load(game) ?: false
+    }
+
+    fun switchGame(config: GameConfig): Boolean {
+        ui()
+        return session?.load?.load(config) ?: false
+    }
+
+    fun switchGame(config: GameConfig, listener: GameListener): Boolean {
+        ui()
+        return session?.load?.switch(config, listener) ?: false
+    }
+
+    fun getCurrentGame(): Game? {
+        ui()
+        return session?.bridge?.active
+    }
+
+    fun getState(): GameState {
+        ui()
+        return session?.load?.state ?: GameState.IDLE
     }
 
     fun send(name: String, data: Any? = null): Boolean {
@@ -115,9 +181,33 @@ object CocosSdk {
         return session?.bridge?.send(name, data) ?: false
     }
 
+    fun setMuted(muted: Boolean): Boolean {
+        ui()
+        return session?.bridge?.setMuted(muted) ?: false
+    }
+
+    fun detachListener(listener: GameListener): Boolean {
+        ui()
+        if (pendingClose === listener) {
+            pendingClose = null
+            return true
+        }
+        return session?.detach(listener) ?: false
+    }
+
     fun close() {
         ui()
         session?.close()
+    }
+
+    /** A previous page cannot tear down the next page's session. */
+    fun close(listener: GameListener): Boolean {
+        ui()
+        if (pendingClose === listener) return detachListener(listener)
+        val current = session ?: return false
+        if (current.bridge.listener !== listener) return false
+        current.close(notify = false)
+        return true
     }
 
     internal fun attach(activity: GameActivity): Boolean {
@@ -131,71 +221,75 @@ object CocosSdk {
     }
 
     internal fun message(endpoint: GameEndpoint, event: String, data: String?) {
-        val current = session ?: return
-        if (current.endpoint === endpoint && !current.closing) current.bridge.receive(event, data)
+        session?.takeIf { it.endpoint === endpoint && !it.closing }?.bridge?.receive(event, data)
     }
 
     internal fun foreground(endpoint: GameEndpoint, resumed: Boolean) {
-        val current = session ?: return
-        if (current.endpoint === endpoint && !current.closing) current.foreground(resumed)
+        session?.takeIf { it.endpoint === endpoint && !it.closing }?.foreground(resumed)
     }
 
     internal fun failed(endpoint: GameEndpoint, error: Throwable) {
-        val current = session ?: return
-        if (current.endpoint === endpoint && !current.closing) current.bridge.fail(error, true)
+        session?.takeIf { it.endpoint === endpoint && !it.closing }?.bridge?.fail(error, true)
     }
 
-    internal fun destroyed(endpoint: GameEndpoint) {
+    internal fun destroyed(endpoint: GameEndpoint, abandoned: Boolean = false) {
         val current = session ?: return
         if (current.endpoint !== endpoint) return
         current.endpoint = null
-        current.close()
+        current.close(notify = !abandoned)
         current.release()
     }
 
-    private class Session(val token: Long, val cache: BundleStore, val listener: GameListener) {
+    private class Session(
+        val token: Long,
+        private val cache: BundleStore,
+        val host: WeakReference<Activity>,
+        listener: GameListener
+    ) {
         var endpoint: GameEndpoint? = null
-        var closing = false
         var launching = false
         private var paused = false
         private var timeoutMillis = 0L
-        private var task: GameTask? = null
-        private val timeout = Runnable {
-            if (launching) launching = false
-            if (closing) release() else bridge.fail(TimeoutException("Cocos startup or scene load timed out"), true)
-        }
-        val bridge: GameBridge = GameBridge(listener,
+        private var closingListener: GameListener? = null
+        private var observer: HostObserver? = null
+        val load = GameLoad(listener, usage,
+            { config, complete ->
+                io.submit(GameErrorCode.MANIFEST, complete) { task, _ -> cache.resolve(config, task) }
+            },
+            { game, report, complete ->
+                io.submit(GameErrorCode.RESOURCE, complete, report) { task, progress ->
+                    System.loadLibrary("cocos")
+                    cache.prepare(game, task, forSession = true, progress = progress)
+                }
+            }, ::launch,
             { event, data -> endpoint?.dispatchToGame(event, data) },
             { loading ->
                 endpoint?.showProgress(loading)
                 watch(if (loading) 90_000 else 0)
-            }, ::close)
-
-        fun load(game: Game, host: WeakReference<Activity>?): Boolean {
-            if (closing || !bridge.begin(game)) return false
-            task = submit<File>({ result ->
-                task = null
-                result.fold({ folder ->
-                    bridge.installed(folder)
-                    if (host != null) launch(host.get())
-                }, { bridge.fail(it) })
-            }) { job ->
-                if (host != null) System.loadLibrary("cocos")
-                cache.prepare(game, job) { percent ->
-                    main.post {
-                        if (!job.cancelled && !closing) {
-                            if (host != null && host.get()?.isDestroyed != false) close()
-                            else listener.onProgress(game, Phase.DOWNLOAD, percent)
-                        }
-                    }
-                }
-            }
-            return true
+            }, { close() })
+        val bridge get() = load.bridge
+        val closing get() = load.state == GameState.CLOSING
+        private val timeout = Runnable {
+            if (launching) launching = false
+            if (closing) release() else bridge.fail(TimeoutException("Cocos startup or scene load timed out"), true)
         }
 
-        private fun launch(host: Activity?) {
-            if (host == null || host.isFinishing || host.isDestroyed) {
-                close()
+        fun observeHost(app: Application) {
+            observer = HostObserver(app, host) { close(notify = false) }
+        }
+
+        fun detach(listener: GameListener): Boolean {
+            if (closingListener === listener) {
+                closingListener = null
+                return true
+            }
+            return bridge.detach(listener)
+        }
+
+        private fun launch() {
+            val owner = host.get()
+            if (owner == null || owner.isFinishing || owner.isDestroyed) {
+                close(notify = false)
                 return
             }
             val embedded = endpoint as? EmbeddedGame
@@ -207,7 +301,7 @@ object CocosSdk {
             launching = true
             watch(30_000)
             try {
-                host.startActivity(Intent(host, GameActivity::class.java).putExtra("session", token))
+                owner.startActivity(Intent(owner, GameActivity::class.java).putExtra("session", token))
             } catch (error: RuntimeException) {
                 launching = false
                 bridge.fail(error, true)
@@ -225,12 +319,13 @@ object CocosSdk {
             watch(timeoutMillis)
         }
 
-        fun close() {
-            if (closing) return
-            closing = true
-            task?.cancel()
-            task = null
-            bridge.stop()
+        fun close(notify: Boolean = true) {
+            if (closing) {
+                if (!notify) closingListener = null
+                return
+            }
+            val target = load.stop()
+            if (notify) closingListener = target
             if (launching) return
             main.removeCallbacks(timeout)
             val current = endpoint
@@ -240,8 +335,47 @@ object CocosSdk {
         fun release() {
             if (session !== this) return
             main.removeCallbacks(timeout)
+            observer?.unregister()
+            observer = null
+            val hadScene = usage.active != null
+            load.released()
             session = null
-            main.post { listener.onClosed() }
+            if (hadScene) scheduleTrim(cache)
+            pendingClose = closingListener
+            closingListener = null
+            if (pendingClose != null) postClosed(token, host)
         }
+    }
+
+    private fun scheduleTrim(cache: BundleStore) {
+        io.submit<Unit>(GameErrorCode.STORAGE, {}) { task, _ -> cache.trim(task) }
+    }
+
+    private fun postClosed(token: Long, host: WeakReference<Activity>) {
+        main.post {
+            if (generation != token) return@post
+            val target = pendingClose
+            pendingClose = null
+            val owner = host.get()
+            if (owner != null && !owner.isDestroyed && !owner.isFinishing) target?.onClosed()
+        }
+    }
+
+    private class HostObserver(
+        private val app: Application,
+        private val host: WeakReference<Activity>,
+        private val destroyed: () -> Unit
+    ) : Application.ActivityLifecycleCallbacks {
+        init { app.registerActivityLifecycleCallbacks(this) }
+        fun unregister() = app.unregisterActivityLifecycleCallbacks(this)
+        override fun onActivityDestroyed(activity: Activity) {
+            if (activity === host.get()) destroyed()
+        }
+        override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityStopped(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
     }
 }

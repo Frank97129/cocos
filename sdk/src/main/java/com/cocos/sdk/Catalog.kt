@@ -19,7 +19,7 @@ class Game internal constructor(
     internal val bytes = files.sumOf { it.size }
     internal val cacheKey = sha256(buildString {
         appendLine(bundleUrl)
-        for (file in files) appendLine("${file.path}:${file.size}:${file.sha256}")
+        for (file in files.sortedBy { it.path }) appendLine("${file.path}:${file.size}:${file.sha256}")
     }.toByteArray())
 }
 
@@ -39,6 +39,7 @@ private val hashPattern = Regex("[A-Za-z0-9_-]{0,64}")
 private val digestPattern = Regex("[a-f0-9]{64}")
 private val forbiddenPath = Regex("""[\\:?#%\x00-\x1f\x7f]""")
 private val builtins = setOf("main", "internal", "resources")
+private val singleGameFile = Regex("game-([A-Za-z0-9][A-Za-z0-9_-]{0,63})[.]json")
 
 internal fun ByteArray.hex(): String = buildString(size * 2) {
     val digits = "0123456789abcdef"
@@ -58,22 +59,35 @@ private fun validPath(path: String): Boolean =
         it.isNotEmpty() && !it.endsWith('.') && !it.endsWith(' ') && it.toByteArray().size <= 255
     }
 
-internal fun baseUrl(catalogUrl: String): String {
+internal fun baseUrl(catalogUrl: String, custom: Boolean = false): String {
     val address = URI(catalogUrl)
+    val fileName = address.rawPath?.substringAfterLast('/').orEmpty()
     require(address.scheme == "https" && !address.host.isNullOrBlank() && address.rawUserInfo == null &&
         address.rawQuery == null && address.rawFragment == null && address.port in -1..65535 &&
-        address.normalize() == address && address.rawPath.endsWith("/games.json") &&
+        address.normalize() == address && (fileName == "games.json" || singleGameFile.matches(fileName) ||
+            custom && Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}[.]json").matches(fileName)) &&
         !Regex("%(?:2f|5c|2e|00)", RegexOption.IGNORE_CASE).containsMatchIn(address.rawPath)) {
-        "Expected a trusted HTTPS URL ending in /games.json"
+        "Expected a trusted HTTPS catalog URL"
     }
-    return catalogUrl.removeSuffix("/games.json")
+    return catalogUrl.substringBeforeLast('/')
 }
 
-internal fun catalog(catalogUrl: String, data: ByteArray): List<Game> {
-    val base = baseUrl(catalogUrl)
+internal fun catalog(catalogUrl: String, data: ByteArray, parser: GameManifestParser? = null): List<Game> {
+    val base = baseUrl(catalogUrl, parser != null)
     require(data.size <= MAX_JSON)
-    val games = JSONObject(data.toString(Charsets.UTF_8)).getJSONArray("games")
+    val raw = data.toString(Charsets.UTF_8)
+    val normalized = if (parser == null) raw else parser.parse(raw).toString().also {
+        require(it.toByteArray().size <= MAX_JSON) { "Normalized catalog exceeds 8 MiB" }
+    }
+    val root = JSONObject(normalized)
+    val singleId = singleGameFile.matchEntire(catalogUrl.substringAfterLast('/'))?.groupValues?.get(1)
+    val games = if (root.has("games")) root.getJSONArray("games") else JSONArray().put(root)
     require(games.length() in 1..100)
+    if (singleId != null) {
+        require(games.length() == 1 && games.getJSONObject(0).string("id") == singleId) {
+            "Single-game manifest must match its file name"
+        }
+    }
     val seen = mutableSetOf<String>()
     return List(games.length()) { index ->
         val entry = games.getJSONObject(index)

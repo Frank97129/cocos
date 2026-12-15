@@ -14,16 +14,28 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 
 class GameTask internal constructor() {
+    private val signal = CountDownLatch(1)
+    internal val cleanup = AtomicReference<(() -> Unit)?>(null)
     @Volatile internal var cancelled = false
         private set
     @Volatile internal var call: Call? = null
 
     fun cancel() {
         cancelled = true
+        signal.countDown()
+        cleanup.getAndSet(null)?.invoke()
         call?.cancel()
+    }
+
+    internal fun backoff(millis: Long) {
+        signal.await(millis, TimeUnit.MILLISECONDS)
+        checkActive()
     }
 
     internal fun checkActive() {
@@ -34,6 +46,8 @@ class GameTask internal constructor() {
 internal fun interface Source {
     fun read(url: String, task: GameTask, consume: (InputStream) -> Unit)
 }
+
+private class HttpFailure(val status: Int) : IOException("HTTP " + status)
 
 internal object HttpsSource : Source {
     private val client = OkHttpClient.Builder()
@@ -48,7 +62,7 @@ internal object HttpsSource : Source {
         try {
             task.checkActive()
             call.execute().use { response ->
-                if (response.code() != 200) throw IOException("HTTP " + response.code())
+                if (response.code() != 200) throw HttpFailure(response.code())
                 consume(response.body()?.byteStream() ?: throw IOException("Empty body"))
             }
         } finally {
@@ -57,8 +71,38 @@ internal object HttpsSource : Source {
     }
 }
 
-internal class BundleStore(private val root: File, private val source: Source = HttpsSource) {
+internal class BundleStore(
+    private val root: File,
+    private val source: Source = HttpsSource,
+    private val options: SdkOptions = SdkOptions(),
+    private val usage: CacheUsage = CacheUsage()
+) {
     private val buffer = ByteArray(64 * 1024)
+    private val policy = CachePolicy(root, options, usage)
+
+    private fun fetch(url: String, task: GameTask, consume: (InputStream) -> Unit) {
+        var retries = 0
+        while (true) {
+            task.checkActive()
+            try {
+                source.read(url, task, consume)
+                return
+            } catch (error: IOException) {
+                task.checkActive()
+                if (error is java.nio.file.FileSystemException || error is java.io.FileNotFoundException) throw error
+                val transient = when (error) {
+                    is SSLException -> false
+                    is HttpFailure -> error.status == 408 || error.status == 429 || error.status in 500..599
+                    else -> true
+                }
+                if (!transient || retries >= options.maxRetries) {
+                    throw NetworkFailure(error)
+                }
+                options.log("Retry download " + (retries + 1))
+                task.backoff(200L shl retries++)
+            }
+        }
+    }
 
     private fun copy(input: InputStream, limit: Long, task: GameTask, chunk: (Int) -> Unit): Long {
         var count = 0L
@@ -68,7 +112,11 @@ internal class BundleStore(private val root: File, private val source: Source = 
             if (size < 0) return count
             count += size
             require(count <= limit) { "Response larger than expected" }
-            chunk(size)
+            try {
+                chunk(size)
+            } catch (error: IOException) {
+                throw error.asGameError(GameErrorCode.STORAGE)
+            }
         }
     }
 
@@ -79,16 +127,21 @@ internal class BundleStore(private val root: File, private val source: Source = 
         return file
     }
 
-    fun list(url: String, cached: Boolean, task: GameTask): List<Game> {
-        baseUrl(url)
+    fun list(url: String, cached: Boolean, task: GameTask, parser: GameManifestParser? = null): List<Game> {
+        task.checkActive()
+        baseUrl(url, parser != null)
+        options.checkHost(url)
         val target = File(directory(root), sha256(url.toByteArray()) + ".json")
         val output = ByteArrayOutputStream()
         val read: (InputStream) -> Unit = { input ->
+            output.reset()
             copy(input, MAX_JSON.toLong(), task) { size -> output.write(buffer, 0, size) }
         }
-        if (cached) target.inputStream().use(read) else source.read(url, task, read)
+        if (cached) target.inputStream().use(read) else fetch(url, task, read)
+        task.checkActive()
         val bytes = output.toByteArray()
-        val result = catalog(url, bytes)
+        val result = catalog(url, bytes, parser)
+        task.checkActive()
         if (!cached) {
             val temp = File(root, "catalog.tmp")
             try {
@@ -99,11 +152,20 @@ internal class BundleStore(private val root: File, private val source: Source = 
                 temp.delete()
             }
         }
+        target.setLastModified(System.currentTimeMillis())
+        policy.trim(target, task)
         return result
     }
 
-    fun prepare(game: Game, task: GameTask, progress: (Int) -> Unit): File {
+    fun resolve(config: GameConfig, task: GameTask): Game {
+        val games = list(config.manifestUrl, config.cached, task, config.parser)
+        return games.firstOrNull { it.id == config.gameId }
+            ?: throw GameException(GameErrorCode.GAME_NOT_FOUND, "Game not found in manifest")
+    }
+
+    fun prepare(game: Game, task: GameTask, forSession: Boolean = false, progress: (Int) -> Unit): File {
         task.checkActive()
+        options.checkHost(game.bundleUrl)
         val stage = File(directory(root), "staging")
         removeTree(stage)
         val target = File(root, game.cacheKey)
@@ -113,10 +175,16 @@ internal class BundleStore(private val root: File, private val source: Source = 
         if (found && matches(installed, game, task)) {
             validateConfig(game, File(installed, game.configName).readText())
             task.checkActive()
+            options.log("Bundle cache hit")
+            policy.used(target, game.bytes, task)
             progress(100)
             return installed
         }
 
+        check(usage.active != game.cacheKey && (!found || forSession || usage.pending != game.cacheKey)) {
+            "Cannot repair a mounted bundle"
+        }
+        options.log("Installing bundle")
         var received = 0L
         var previous = -1
         try {
@@ -127,7 +195,10 @@ internal class BundleStore(private val root: File, private val source: Source = 
                 val destination = File(folder, record.path)
                 directory(destination.parentFile!!)
                 val hash = MessageDigest.getInstance("SHA-256")
-                source.read(game.bundleUrl + path, task) { input ->
+                val before = received
+                fetch(game.bundleUrl + path, task) { input ->
+                    received = before
+                    hash.reset()
                     destination.outputStream().use { output ->
                         val length = copy(input, record.size, task) { size ->
                             output.write(buffer, 0, size)
@@ -149,6 +220,7 @@ internal class BundleStore(private val root: File, private val source: Source = 
             task.checkActive()
             removeTree(target)
             Files.move(stage.toPath(), target.toPath(), ATOMIC_MOVE)
+            policy.used(target, game.bytes, task)
             progress(100)
             return installed
         } finally {
@@ -178,14 +250,10 @@ internal class BundleStore(private val root: File, private val source: Source = 
         return count == expected.size
     }
 
-    fun clear() = removeTree(root)
-
-    private fun removeTree(file: File) {
-        val path = file.toPath()
-        if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
-            val entries = file.listFiles() ?: throw IOException("Cannot inspect cache")
-            entries.forEach(::removeTree)
-        }
-        Files.deleteIfExists(path)
+    fun clear() {
+        removeTree(root)
+        usage.sizes.clear()
     }
+
+    fun trim(task: GameTask) = policy.trim(null, task)
 }

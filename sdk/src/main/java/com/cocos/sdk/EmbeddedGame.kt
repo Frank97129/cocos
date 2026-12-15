@@ -153,7 +153,7 @@ internal class EmbeddedGame(private val host: Activity) : FrameLayout(host), Gam
             val owner = parent as? ViewGroup
             if (detaching) main.post { if (parent === owner) owner?.removeView(this) }
             else owner?.removeView(this)
-            CocosSdk.destroyed(this)
+            CocosSdk.destroyed(this, abandoned = detaching || host.isDestroyed)
         }
     }
 
@@ -172,7 +172,7 @@ internal class EmbeddedGame(private val host: Activity) : FrameLayout(host), Gam
     }
 
     override fun onActivityDestroyed(activity: Activity) {
-        if (activity === host) endGame()
+        if (activity === host) dispose(true)
     }
 
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit

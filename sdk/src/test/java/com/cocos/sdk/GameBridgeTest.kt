@@ -39,6 +39,8 @@ class GameBridgeTest {
         assertTrue(bridge.begin(second))
         bridge.installed(File("second").absoluteFile)
         assertEquals("SWITCH_GAME", sent.last().first)
+        bridge.receive("CLOSE_GAME", """{"requestId":1}""")
+        bridge.receive("GAME_EVENT", """{"requestId":1,"name":"past"}""")
         bridge.receive("GAME_ERROR", """{"requestId":1,"message":"old"}""")
         bridge.receive("GAME_READY", """{"requestId":1}""")
         bridge.receive("GAME_READY", """{"requestId":2}""")

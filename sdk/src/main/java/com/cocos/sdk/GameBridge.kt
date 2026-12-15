@@ -10,24 +10,47 @@ interface GameListener {
     fun onReady(game: Game) {}
     fun onEvent(game: Game, name: String, data: Any?) {}
     fun onError(game: Game, error: Throwable)
+    fun onManifestError(config: GameConfig, error: GameException) {}
     fun onClosed() {}
 }
 
 internal class GameBridge(
-    private val listener: GameListener,
+    listener: GameListener,
     private val dispatch: (String, String) -> Unit,
     private val loading: (Boolean) -> Unit,
     private val finish: () -> Unit
 ) {
+    var listener: GameListener? = listener
+        private set
     private var engineReady = false
     private var stopped = false
-    private var active: Game? = null
+    var active: Game? = null
+        private set
+    private var muted: Boolean? = null
     private var activeId = 0L
     private var pending: Game? = null
     private var requestId = 0L
     private var lastProgress = -1
     private var directory: File? = null
     private var sent = false
+
+    fun detach(target: GameListener): Boolean {
+        if (listener !== target) return false
+        listener = null
+        return true
+    }
+
+    fun setMuted(value: Boolean): Boolean {
+        if (stopped) return false
+        muted = value
+        return active == null || sent || send("setMuted", value)
+    }
+
+    fun cancelDownload() {
+        check(!sent)
+        pending = null
+        directory = null
+    }
 
     fun begin(game: Game): Boolean {
         if (stopped || pending != null) return false
@@ -75,13 +98,13 @@ internal class GameBridge(
                 val origin = message.optLong("requestId", if (sent) requestId else activeId)
                 val game = when {
                     sent && origin == requestId -> pending
-                    origin == activeId -> active
+                    !sent && origin == activeId -> active
                     else -> null
                 } ?: return
                 if (event == "CLOSE_GAME") return finish()
                 val name = message.opt("name") as? String ?: return
                 if (name.isNotBlank()) {
-                    listener.onEvent(game, name, message.opt("data").takeUnless { it == JSONObject.NULL })
+                    listener?.onEvent(game, name, message.opt("data").takeUnless { it == JSONObject.NULL })
                 }
             }
             "GAME_READY", "GAME_ERROR", "PROGRESS" -> {
@@ -93,13 +116,14 @@ internal class GameBridge(
                         active = game
                         activeId = requestId
                         complete()
-                        listener.onReady(game)
+                        muted?.let { send("setMuted", it) }
+                        listener?.onReady(game)
                     }
                     "PROGRESS" -> {
                         val percent = message.optInt("percent", -1)
                         if (percent in 0..100 && percent > lastProgress) {
                             lastProgress = percent
-                            listener.onProgress(game, Phase.LOAD, percent)
+                            listener?.onProgress(game, Phase.LOAD, percent)
                         }
                     }
                 }
@@ -125,15 +149,20 @@ internal class GameBridge(
     fun fail(error: Throwable, fatal: Boolean = false) {
         val game = pending ?: active ?: return
         if (stopped) return
+        val target = listener
         complete()
         if (fatal || active == null) finish()
-        listener.onError(game, error)
+        else muted?.let { send("setMuted", it) }
+        target?.onError(game, error.asGameError(GameErrorCode.ENGINE))
     }
 
-    fun stop() {
+    fun stop(): GameListener? {
+        val target = listener
+        listener = null
         stopped = true
         pending = null
         active = null
         directory = null
+        return target
     }
 }

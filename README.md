@@ -1,8 +1,8 @@
 # Cocos Android 游戏加载 SDK
 
-`io.github.frank97129:cocos-sdk:1.1.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+`io.github.frank97129:cocos-sdk:1.2.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-直播间通过 `CocosSdk.openIn(host, container, game, listener)` 把游戏嵌入指定的 `FrameLayout`。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。原有 `open` 全屏入口仍可用。两种模式共享一个游戏会话。
+直播间通过 `CocosSdk.openIn(host, container, config, listener)` 把当前游戏嵌入指定的 `FrameLayout`。房内切换调用 `CocosSdk.switchGame(next, listener)`，离房调用 `CocosSdk.close(listener)`。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。原有 `open` 全屏入口仍可用。两种模式共享一个游戏会话。
 
 **接入前确认**　当前 AAR 只内置 Bootstrap 和默认引擎模块。远端仅接收与它匹配的纯资源 Asset Bundle。带自定义脚本的游戏需要先把组件编进启动工程并重建 AAR。独立游戏的完整 `data`、Web 构建、JS/JSB 补丁、APK 或 ZIP 无法直接加载。
 
@@ -26,7 +26,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.1.0")
+    implementation("io.github.frank97129:cocos-sdk:1.2.0")
 }
 ```
 
@@ -34,9 +34,22 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
 
 工程验证版本为 Kotlin 2.2.10、AGP 8.10.1、JDK 17、compileSdk 36。AAR 已声明 Activity、网络权限和混淆规则，并包含引擎依赖的 4 个 JAR。不要重复引入 Cocos、同名 GameActivity 库、`libcocos.so` 或覆盖 `assets/main.js`、`application.js`、`src/`、`jsb-adapter/`、`assets/{internal,main}/`。宿主若同时支持其他 ABI，请仅在 arm64 进程展示此入口。
 
-## 直播间内嵌
+## 每个房间只显示一个游戏
 
-在直播间布局中放一个专用 `FrameLayout`。例如父布局为 `FrameLayout` 时，下面的容器在底部显示，高度由宿主决定。
+宿主决定当前房间是否有游戏、何时换游戏和容器大小。SDK 进程内只允许一个活动会话。游戏选择列表由业务管理，SDK 只接收当前选中的游戏。房间业务 JSON 可以任意命名，例如有游戏时返回
+
+```json
+{
+  "game": {
+    "id": "slot",
+    "url": "https://cdn.example.com/games/game-slot.json"
+  }
+}
+```
+
+无游戏时可返回 `{"game":null}`。上下滑动时只处理已选中的页面，预加载出来的相邻页面不要调用 `openIn`。每次进入房间创建独立的 listener，切到无游戏房间也要关闭旧会话。不要等 ViewPager2 回收 Fragment 才关闭。
+
+在直播间布局中预留一个专用 `FrameLayout`，例如
 
 ```xml
 <FrameLayout
@@ -46,48 +59,86 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
     android:layout_gravity="bottom" />
 ```
 
-在前台 Activity 的布局上屏后调用，Fragment 可使用 `requireActivity()` 和自己的容器。容器需在该 Activity 的硬件加速窗口中。目录、下载及游戏回调在主线程执行。请替换域名和游戏 ID。
+以下 Kotlin 片段在前台 Activity 的容器上屏后调用。示例中的 `gameJson` 为宿主取得的当前游戏对象。Fragment 使用 `requireActivity()` 和自己的容器。请替换示例域名。
 
 ```kotlin
 import com.cocos.sdk.*
 
-val host = this
-val container = host.findViewById<android.widget.FrameLayout>(R.id.gameContainer)
 val listener = object : GameListener {
-    override fun onProgress(game: Game, phase: Phase, percent: Int) {
-        android.util.Log.d("Cocos", "$phase $percent%")
+    override fun onManifestError(config: GameConfig, error: GameException) {
+        android.util.Log.e("Cocos", "清单失败 ${error.code}", error)
     }
+    override fun onError(game: Game, error: Throwable) {
+        android.util.Log.e("Cocos", "游戏失败 ${game.id}", error)
+    }
+    override fun onProgress(game: Game, phase: Phase, percent: Int) {}
     override fun onReady(game: Game) {
         CocosSdk.send("language", "zh-CN")
     }
-    override fun onEvent(game: Game, name: String, data: Any?) {
-        android.util.Log.d("Cocos", name)
-    }
-    override fun onError(game: Game, error: Throwable) {
-        android.util.Log.e("Cocos", game.id, error)
-    }
+    override fun onEvent(game: Game, name: String, data: Any?) {}
     override fun onClosed() {}
 }
 
-val query = CocosSdk.listGames(host, "https://cdn.example.com/games/games.json") { result ->
-    result.onSuccess { games ->
-        games.find { it.id == "puzzle" }?.let { game ->
-            if (!CocosSdk.openIn(host, container, game, listener)) {
-                android.util.Log.w("Cocos", "请检查容器、硬件加速、页面状态和已有会话")
-            }
-        }
-    }.onFailure { android.util.Log.e("Cocos", "读取目录失败", it) }
-}
+val current = GameConfig(
+    gameId = gameJson.getString("id"),
+    manifestUrl = gameJson.getString("url")
+)
+val accepted = CocosSdk.openIn(this, gameContainer, current, listener)
+if (accepted) CocosSdk.setMuted(true)
 ```
 
-- `listGames(..., cached = true)` 只读上次成功的本地目录。游戏文件也已完整缓存时可离线打开。默认联网读取目录，失败不会自动回退。
-- `prepare(context, game, onProgress = { percent -> ... }) { result -> ... }` 可独立预下载。目录和预下载返回的 `GameTask` 可在页面销毁时调用 `cancel()`，取消后不再回调。
-- `openIn` 在容器最底层添加 SDK 的游戏视图。游戏画面通过 `TextureView` 输出，触摸以容器内坐标转发。调整容器布局可改变显示区域，游戏场景自身须适配相应宽高比。直播画面、聊天、礼物和关闭按钮由宿主控制。RTC 使用置顶 SurfaceView 时需在真机检查遮挡。
-- 内嵌模式不跳转 Activity、不锁定方向、不申请音频焦点，也不接管返回键。游戏音效仍可能与直播混音，按业务需要通过宿主事件让游戏静音。宿主暂停、容器隐藏时暂停游戏，重新可见后恢复。移除容器或销毁宿主会结束会话。离开直播间时取消 `query`，并对当前房间已打开的游戏调用 `CocosSdk.close()`，只移除 SDK 自己的视图。Fragment 应在 `onDestroyView` 解绑。
-- 在主线程调用 `openIn`、`switchGame(nextGame)`、`send` 和 `close()`。前三者返回是否受理。等 `onReady` 再切换。加载期间拒绝重叠请求。切换失败保留原场景，启动失败或加载超时关闭会话。同名包更新版本请先关闭，等 `onClosed` 后再打开。
-- 宿主可展示 `Phase.DOWNLOAD` 和 `Phase.LOAD` 两段进度。初次下载时可用 `close()` 取消。游戏侧 `closeGame()` 同样会退出。监听器持有至会话结束，避免捕获短生命周期的 View。需要独立横屏全屏页面时调用 `CocosSdk.open(host, game, listener)`。
-- `CocosSdk.send(name, data)` 支持 JSON 基本类型、`JSONObject`、`JSONArray`，消息不超过 65,536 个字符。内置组件从 `Bootstrap.ts` 导入 `hostEvents`、`sendGameEvent`、`closeGame`。用 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，销毁时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
-- 按文件清单和版本缓存到 `filesDir/cocos-sdk/v1`，每次打开都复核大小和 SHA-256。旧版本保留到手动清理。关闭会话后，在主线程用 `CocosSdk.clearCache(context) { result -> ... }` 清除目录和资源缓存。
+在同一个房间收到换游戏的通知时，复用当前容器和监听器。成功后 `onReady` 指向新游戏。普通切换失败会保留原场景，宿主可通过 `getCurrentGame()` 确认当前游戏。
+
+```kotlin
+val next = GameConfig("puzzle", "https://cdn.example.com/games/game-puzzle.json")
+val switching = CocosSdk.switchGame(next, listener)
+```
+
+离开此房间、游戏入口被关闭或 `onDestroyView` 时执行
+
+```kotlin
+CocosSdk.close(listener)
+```
+
+- 以上界面 API 在主线程调用。`openIn` 和 `switchGame` 返回是否受理，实际完成以 `onReady` 为准。`getState()` 返回 IDLE、RESOLVING、DOWNLOADING、LOADING、READY 或 CLOSING。
+- 用 `GameConfig` 调用 `openIn` 会替换同一 Activity 的旧内嵌会话，取消旧清单请求和下载，并屏蔽旧回调。切换房间时即便游戏 ID 相同，也应建立新会话。首次加载未就绪、正在切场景或正在关闭时，`switchGame` 返回 false。此时宿主可保留最后一次选择，等就绪后再切。已有活动游戏时，新请求可以替换仍在查清单或下载的切换请求。
+- `switchGame(next, listener)` 和 `close(listener)` 校验监听器实例，旧页面的迟到请求不会作用于新会话。`close(listener)` 静默解绑并关闭，适合离房。`detachListener(listener)` 仅解绑，之后要用全局 `close()` 结束会话。仅当前页面确实拥有活动游戏时才用无监听器的全局接口。
+- 普通 `close()` 或游戏侧 `closeGame()` 在会话释放后通知 `onClosed`。页面销毁、容器移除、静默关闭或已有新会话接管时不再通知旧页面。启动失败、加载超时会结束会话。同名包更换版本会回报 REOPEN_REQUIRED，此时用 `openIn` 重新打开该游戏。
+- 游戏通过 TextureView 在容器底层显示，窗口需要硬件加速。容器隐藏或宿主暂停时游戏暂停，恢复可见后继续。内嵌不跳转 Activity、不锁方向、不申请音频焦点、不接管返回键。游戏适配容器宽高比，视频叠层和触摸需在真实直播间验证。
+- `setMuted(true)` 通过 HOST_EVENT 发送 `setMuted` 布尔值，支持打开后提前指定，房内切换成功后自动重发。游戏组件负责处理各音源，SDK 不调节系统音量。`send(name, data)` 在就绪后调用，支持 JSON 基本类型、JSONObject、JSONArray，消息不超过 65,536 个字符。游戏组件从 Bootstrap.ts 导入 `hostEvents`、`sendGameEvent`、`closeGame`，通过 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，禁用时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
+
+## 清单适配、预加载与缓存
+
+房间接口的数据结构由宿主映射到 `GameConfig`。发布工具生成的 `game-slot.json` 直接包含一项游戏对象，文件名、对象 id 和 gameId 必须一致。旧版 `games.json` 仍支持按 gameId 选取。新增无关字段不影响解析。
+
+若 CDN 上的清单也变了，例如 `payload.item` 包含游戏对象，且 `id` 改名为 `game_key`，可在宿主提供适配器，SDK 继续执行相同的安全校验。
+
+```kotlin
+val parser = GameManifestParser { json ->
+    val item = org.json.JSONObject(json).getJSONObject("payload").getJSONObject("item")
+    item.put("id", item.getString("game_key"))
+}
+val config = GameConfig("slot", "https://cdn.example.com/games/slot-v2.json", parser)
+```
+
+解析器在 IO 线程运行，返回标准的单游戏对象或包含 `games` 数组的对象。请勿持有页面。单游戏对象要求有 `id`、`title`、`version`、`engineVersion`、`scene`、`md5Version`、`bundleUrl`、`files`。文件记录包含相对路径 `path`、字节数 `size` 和 64 位小写 `sha256`。资源地址必须为清单同级的 `<版本>/<id>`。适配器可使用自定义 .json 文件名，不能跳过路径、扩展名、大小、引擎和文件摘要校验。缓存按 URL 保存原始清单，离线读取时仍传同一个解析器。
+
+可选配置在 Application 的 onCreate 中调用，不会启动引擎或联网。上线时建议限定自有域名。日志回调可能运行在工作线程，请使用应用级对象。
+
+```kotlin
+CocosSdk.init(this, SdkOptions(
+    allowedHosts = setOf("cdn.example.com"),
+    maxCacheBytes = 512L * 1024 * 1024,
+    maxRetries = 1,
+    logger = { android.util.Log.d("Cocos", it) }
+))
+```
+
+- `CocosSdk.preload(config) { result -> ... }` 返回可取消的 GameTask，成功得到已缓存的 Game。预加载不会启动引擎，离开页面时调用 `task.cancel()`。未调用 init 时可用 `preload(context, config)` 和 `clearCache(context) { ... }`。
+- 默认联网检查清单，`config.copy(cached = true)` 只读取本地清单。游戏文件也已完整缓存时才可离线打开。网络中断或暂时性 HTTP 错误按文件有限重试，默认重试 1 次，可设 0 到 3 次。校验失败不重试。
+- 缓存位于 `filesDir/cocos-sdk/v1`，每次打开复核大小和 SHA-256。新包校验安装成功后回收同 ID 的旧缓存，超过预算按最近使用时间清理。游戏 ID 应在所有清单中唯一。运行中、正在挂载和本次刚安装的包受保护，缓存可以暂时超过预算。无活动会话时可调用 `clearCache()`。
+- 清单加载失败时回调 `onManifestError`，已定位游戏后失败回调 `onError`。GameException 的 code 区分 MANIFEST、GAME_NOT_FOUND、NETWORK、STORAGE、RESOURCE、ENGINE、TIMEOUT、REOPEN_REQUIRED。进度通过 DOWNLOAD 和 LOAD 分别报告，回调在主线程执行。
+- 保留 `listGames(context, catalogUrl)`、`prepare(context, game)`、`openIn(host, container, game, listener)` 和全屏 `open`。旧版传入 Game 的打开方式在已有会话时仍返回 false。
 
 ## 导出和发布资源
 
@@ -99,7 +150,7 @@ val query = CocosSdk.listGames(host, "https://cdn.example.com/games/games.json")
 node tools/publish.mjs --remote creator/build/android/remote --version 1.0.0 --base-url https://cdn.example.com/games --scene puzzle=Start
 ```
 
-先上传 `dist/1.0.0/` 到同一 HTTPS 根目录，再上传 `dist/games.json`。每次变更使用新版本。只信任自有 HTTPS 域名，SDK 不跟随重定向。SHA-256 校验以目录为准，不能防止目录和资源同时被替换。`--serve` 的 HTTP 回环服务只供工具自查，SDK 不接受明文 URL。
+先上传 `dist/1.0.0/` 到同一 HTTPS 根目录，再上传对应的 `dist/game-puzzle.json`。仍使用总目录时一并上传 `dist/games.json`。总目录包含这次输入目录的全部包，不合并旧清单。每次变更使用新版本。只信任自有 HTTPS 域名，SDK 不跟随重定向。SHA-256 校验以目录为准，不能防止目录和资源同时被替换。`--serve` 的 HTTP 回环服务只供工具自查，SDK 不接受明文 URL。
 
 每包最多 10,000 个非空文件、单文件 128 MiB、总计 512 MiB，目录和单份配置各不超过 8 MiB。文件扩展名受白名单约束。脚本、原生模块、引擎裁剪配置或内置依赖有变化时，重新交付 AAR 并区分不同宿主版本的发布目录。
 

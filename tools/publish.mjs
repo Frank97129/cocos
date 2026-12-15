@@ -179,6 +179,10 @@ export async function publish({ remote, version, out = defaultOut, baseUrl = loc
     }
     const catalog = JSON.stringify({ games }) + '\n';
     requireValid(Buffer.byteLength(catalog) <= 8 * MiB, 'games.json 超过 8 MiB');
+    requireValid(!/^(games|game-[\w-]+)\.json$/i.test(version), '版本号不能与清单文件名重复');
+    for (const game of games) {
+      writeFileSync(join(staging, 'game-' + game.id + '.json'), JSON.stringify(game) + '\n', { flag: 'wx' });
+    }
     const release = join(destination, version);
     if (existsSync(release)) {
       const existing = directory(release);
@@ -191,6 +195,10 @@ export async function publish({ remote, version, out = defaultOut, baseUrl = loc
       renameSync(stage, release);
     }
     writeFileSync(join(staging, 'games.json'), catalog, { flag: 'wx' });
+    for (const game of games) {
+      const name = 'game-' + game.id + '.json';
+      renameSync(join(staging, name), join(destination, name));
+    }
     renameSync(join(staging, 'games.json'), join(destination, 'games.json'));
     return { games, destination, base };
   } finally {
@@ -203,6 +211,7 @@ export function serve({ games, destination, base }) {
   requireValid(url.origin === local && url.pathname === '/', '--serve 仅支持 ' + local);
   const allowed = new Set(['/games.json']);
   for (const game of games) {
+    allowed.add('/game-' + game.id + '.json');
     for (const file of game.files) allowed.add('/' + game.version + '/' + game.id + '/' + file.path);
   }
   return createServer((request, response) => {

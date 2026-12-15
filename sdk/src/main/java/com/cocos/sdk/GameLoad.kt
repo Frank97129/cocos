@@ -1,0 +1,112 @@
+package com.cocos.sdk
+
+import java.io.File
+
+/** All callbacks enter on the main thread, including completions from the IO worker. */
+internal class GameLoad(
+    listener: GameListener,
+    private val usage: CacheUsage,
+    private val resolve: (GameConfig, (Result<Game>) -> Unit) -> GameTask,
+    private val download: (Game, (Int) -> Unit, (Result<File>) -> Unit) -> GameTask,
+    private val launch: () -> Unit,
+    dispatch: (String, String) -> Unit,
+    private val progress: (Boolean) -> Unit,
+    private val finish: () -> Unit
+) {
+    var state = GameState.IDLE
+        private set
+    private var task: GameTask? = null
+    private var generation = 0L
+    val bridge = GameBridge(listener, dispatch, ::sceneLoading, finish)
+
+    private fun sceneLoading(loading: Boolean) {
+        if (loading) state = GameState.LOADING
+        else {
+            usage.active = bridge.active?.cacheKey
+            usage.pending = null
+            state = if (bridge.active == null) GameState.IDLE else GameState.READY
+        }
+        progress(loading)
+    }
+
+    private fun begin(): Boolean {
+        when (state) {
+            GameState.CLOSING, GameState.LOADING -> return false
+            GameState.RESOLVING, GameState.DOWNLOADING -> {
+                if (bridge.active == null) return false
+                task?.cancel()
+                bridge.cancelDownload()
+                usage.pending = null
+            }
+            else -> Unit
+        }
+        generation++
+        return true
+    }
+
+    fun load(config: GameConfig): Boolean {
+        if (!begin()) return false
+        val request = generation
+        state = GameState.RESOLVING
+        task = resolve(config) { result ->
+            if (generation != request) return@resolve
+            task = null
+            result.fold({ startDownload(it, request) }, { error ->
+                val target = bridge.listener
+                if (bridge.active == null) finish() else state = GameState.READY
+                target?.onManifestError(config, error.asGameError(GameErrorCode.MANIFEST))
+            })
+        }
+        return true
+    }
+
+    fun switch(config: GameConfig, owner: GameListener): Boolean {
+        if (bridge.listener !== owner || bridge.active == null) return false
+        return load(config)
+    }
+
+    fun load(game: Game): Boolean {
+        if (!begin()) return false
+        startDownload(game, generation)
+        return true
+    }
+
+    private fun startDownload(game: Game, request: Long) {
+        val active = bridge.active
+        if (active?.id == game.id && active.cacheKey != game.cacheKey) {
+            state = GameState.READY
+            bridge.listener?.onError(game, GameException(GameErrorCode.REOPEN_REQUIRED,
+                "Close and reopen to change a mounted bundle version"))
+            return
+        }
+        check(bridge.begin(game))
+        usage.pending = game.cacheKey
+        state = GameState.DOWNLOADING
+        task = download(game, { percent ->
+            if (generation == request && state == GameState.DOWNLOADING) {
+                bridge.listener?.onProgress(game, Phase.DOWNLOAD, percent)
+            }
+        }) { result ->
+            if (generation != request) return@download
+            task = null
+            result.fold({ folder ->
+                state = GameState.LOADING
+                bridge.installed(folder)
+                if (active == null) launch()
+            }, { bridge.fail(it.asGameError(GameErrorCode.RESOURCE)) })
+        }
+    }
+
+    fun stop(): GameListener? {
+        state = GameState.CLOSING
+        generation++
+        task?.cancel()
+        task = null
+        return bridge.stop()
+    }
+
+    fun released() {
+        usage.active = null
+        usage.pending = null
+    }
+}

@@ -129,6 +129,172 @@ class BundleStoreTest {
         }
     }
 
+    @Test fun singleGameManifestBindsFileNameAndSelectionToOneVerifiedEntry() {
+        val manifest = "$base/game-unit.json"
+        val payload = entry.toString().toByteArray()
+        val cache = BundleStore(root, Source { _, _, consume -> payload.inputStream().use(consume) })
+        val selection = GameConfig("unit", manifest)
+        assertEquals(game.cacheKey, cache.resolve(selection, GameTask()).cacheKey)
+        assertEquals(game.cacheKey, cache.resolve(selection.copy(cached = true), GameTask()).cacheKey)
+        assertThrows(IllegalArgumentException::class.java) { catalog("$base/game-other.json", payload) }
+        assertThrows(IllegalArgumentException::class.java) {
+            catalog(manifest, JSONObject().put("games", JSONArray().put(entry).put(entry)).toString().toByteArray())
+        }
+        assertEquals(GameErrorCode.GAME_NOT_FOUND, assertThrows(GameException::class.java) {
+            cache.resolve(selection.copy(gameId = "other"), GameTask())
+        }.code)
+    }
+
+    @Test fun customEnvelopeAndKeysResolveOnlineAndOfflineWithFullValidation() {
+        val customUrl = "$base/catalog-v2.json"
+        val original = entry
+        original.put("game_key", original.remove("id"))
+        var body = JSONObject().put("payload", JSONObject().put("items", JSONArray().put(original)))
+        val parser = GameManifestParser { raw ->
+            val items = JSONObject(raw).getJSONObject("payload").getJSONArray("items")
+            val item = items.getJSONObject(0)
+            item.put("id", item.remove("game_key"))
+            JSONObject().put("games", items)
+        }
+        val config = GameConfig("unit", customUrl, parser)
+        val store = BundleStore(root, Source { address, _, consume ->
+            hits++
+            assertEquals(customUrl, address)
+            body.toString().byteInputStream().use(consume)
+        })
+        assertEquals(game.cacheKey, store.resolve(config, GameTask()).cacheKey)
+        val offline = config.copy(cached = true)
+        assertEquals("Unit", store.resolve(offline, GameTask()).title)
+        assertEquals(1, hits)
+        assertEquals(GameErrorCode.GAME_NOT_FOUND, assertThrows(GameException::class.java) {
+            store.resolve(offline.copy(gameId = "absent"), GameTask())
+        }.code)
+        assertThrows(IllegalArgumentException::class.java) { baseUrl(customUrl) }
+        original.put("bundleUrl", "https://other.example/1.0/unit")
+        assertThrows(IllegalArgumentException::class.java) { store.resolve(config, GameTask()) }
+        original.put("bundleUrl", "$base/1.0/unit")
+        original.getJSONArray("files").getJSONObject(1).put("path", "import/exec.js")
+        assertThrows(IllegalArgumentException::class.java) { store.resolve(config, GameTask()) }
+        body = JSONObject()
+        assertThrows(org.json.JSONException::class.java) { store.resolve(config, GameTask()) }
+        assertEquals(game.cacheKey, store.resolve(offline, GameTask()).cacheKey)
+    }
+
+    @Test fun allowedHostsAndUrlsAreCheckedBeforeNetworkOrParsing() {
+        val cache = BundleStore(root, source, SdkOptions(allowedHosts = setOf("assets.example")))
+        assertThrows(IllegalArgumentException::class.java) { cache.resolve(GameConfig("unit", url), GameTask()) }
+        assertThrows(IllegalArgumentException::class.java) { cache.prepare(game, GameTask()) {} }
+        assertEquals(0, hits)
+        for (path in listOf("/../index.json", "/index.json?x=1", "/%2e/index.json", "/foo.js", "/a//a.json")) {
+            assertThrows(IllegalArgumentException::class.java) { baseUrl(base + path, true) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { SdkOptions(maxRetries = 10) }
+        assertThrows(IllegalArgumentException::class.java) { SdkOptions(maxCacheBytes = 0) }
+    }
+
+    @Test fun partialReadRetryRestartsDigestAndProgressWithoutRedownloadingOtherFiles() {
+        var attempts = 0
+        val retry = Source { address, task, consume ->
+            if (address.contains("/native/") && attempts++ == 0) {
+                object : java.io.InputStream() {
+                    var first = true
+                    override fun read(): Int = throw IOException("dropped connection")
+                    override fun read(bytes: ByteArray, offset: Int, count: Int): Int {
+                        if (!first) throw IOException("dropped connection")
+                        first = false
+                        return count
+                    }
+                }.use(consume)
+            } else source.read(address, task, consume)
+        }
+        val progress = mutableListOf<Int>()
+        val store = BundleStore(root, retry, SdkOptions(logger = { throw IllegalStateException() }))
+        val folder = store.prepare(game, GameTask()) { progress.add(it) }
+        assertArrayEquals(files.getValue("native/音 频.bin"), File(folder, "native/音 频.bin").readBytes())
+        assertEquals(3, hits)
+        assertEquals(2, attempts)
+        assertEquals(progress.distinct().sorted(), progress)
+        assertEquals(100, progress.last())
+    }
+
+    @Test fun retryStopsOnCancellationAndDoesNotRetryBadHashes() {
+        val job = GameTask()
+        val store = BundleStore(root, Source { _, _, _ -> hits++; throw IOException("timeout") },
+            SdkOptions(maxRetries = 3, logger = { if (it.startsWith("Retry")) job.cancel() }))
+        assertThrows(CancellationException::class.java) { store.list(url, false, job) }
+        assertEquals(1, hits)
+        val selected = game
+        files["cc.config.dd.json"] = "wrong".toByteArray()
+        assertThrows(IllegalArgumentException::class.java) { BundleStore(root, source).prepare(selected, GameTask()) {} }
+        assertEquals(2, hits)
+        assertFalse(File(root, "staging").exists())
+    }
+
+    @Test fun cleanupProtectsActiveAndPendingVersionsAndEvictsObsoleteAfterUse() {
+        val usage = CacheUsage()
+        val cache = BundleStore(root, source, SdkOptions(maxCacheBytes = 1), usage)
+        val old = cache.prepare(game, GameTask()) {}
+        usage.active = game.cacheKey
+        val update = catalog(url, data(entry.put("version", "2").put("bundleUrl", "$base/2/unit"))).single()
+        val store = BundleStore(root, Source { address, task, consume ->
+            source.read(address.replace("/2/", "/1.0/"), task, consume)
+        }, SdkOptions(maxCacheBytes = 1), usage)
+        usage.pending = update.cacheKey
+        val current = store.prepare(update, GameTask(), forSession = true) {}
+        File(current, "import/ab/ab123.json").writeText("{}")
+        assertThrows(IllegalStateException::class.java) { store.prepare(update, GameTask()) {} }
+        File(current, "import/ab/ab123.json").writeText("[]")
+        store.trim(GameTask())
+        assertTrue(old.exists())
+        assertTrue(current.exists())
+        usage.active = update.cacheKey
+        usage.pending = null
+        store.trim(GameTask())
+        assertFalse(old.exists())
+        assertTrue(current.exists())
+        File(current, "index.js").writeText("bad")
+        assertThrows(IllegalStateException::class.java) { store.prepare(update, GameTask()) {} }
+        assertTrue(current.exists())
+    }
+
+    @Test fun reorderingManifestFilesDoesNotDownloadIdenticalAssets() {
+        val store = BundleStore(root, source)
+        val first = store.prepare(game, GameTask()) {}
+        val inventory = entry.getJSONArray("files")
+        val reversed = JSONArray((inventory.length() - 1 downTo 0).map(inventory::getJSONObject))
+        val gameAgain = catalog(url, data(entry.put("files", reversed))).single()
+        assertEquals(first, store.prepare(gameAgain, GameTask()) {})
+        assertEquals(3, hits)
+    }
+
+    @Test fun automaticallyEvictsLeastRecentlyUsedAndObsoleteVersions() {
+        fun installed(key: String, id: String, age: Long): File {
+            val folder = File(root, sha256(key.toByteArray()))
+            File(folder, id).mkdirs()
+            File(folder, "$id/test").writeBytes(ByteArray(16))
+            assertTrue(folder.setLastModified(age * 1000))
+            return folder
+        }
+        val stale = installed("old", "one", 10)
+        val other = installed("other", "two", 20)
+        val replaced = installed("stale", "three", 30)
+        val fresh = installed("fresh", "three", 40)
+        val store = BundleStore(root, source, SdkOptions(maxCacheBytes = 32))
+        store.trim(GameTask())
+        assertFalse(stale.exists())
+        assertTrue(other.exists())
+        assertFalse(replaced.exists())
+        assertTrue(fresh.exists())
+    }
+
+    @Test fun retriesAreBoundedAndNetworkErrorsHaveStableCodes() {
+        val store = BundleStore(root, Source { _, _, _ -> hits++; throw IOException("offline") },
+            SdkOptions(maxRetries = 1))
+        val failure = assertThrows(IOException::class.java) { store.list(url, false, GameTask()) }
+        assertEquals(2, hits)
+        assertEquals(GameErrorCode.NETWORK, failure.asGameError(GameErrorCode.MANIFEST).code)
+    }
+
     @Test fun packedSceneAndCompressedIdMatchAndroidOutput() {
         val scene = "74oZSAdY1FsIQ/P3nr/2Mw"
         config.put("uuids", JSONArray().put(scene))

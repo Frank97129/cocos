@@ -43,7 +43,26 @@ val prepareEngine by tasks.registering(Sync::class) {
                 if (line.contains("sVibrateService.vibrate((long)")) ""
                 else line.replace("if (sVibrateService != null",
                     "if (GlobalObject.getContext().checkSelfPermission(android.Manifest.permission.VIBRATE) == android.content.pm.PackageManager.PERMISSION_GRANTED && sVibrateService != null")
+                    .replace("GlobalObject.getActivity().finish();",
+                        "if (GlobalObject.getActivity() instanceof CocosActivity) GlobalObject.getActivity().finish(); else com.cocos.sdk.CocosSdk.INSTANCE.close();")
+                    .replace("public static void setKeepScreenOn(boolean keepScreenOn) {",
+                        "public static void setKeepScreenOn(boolean keepScreenOn) { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return;")
+                    .replace("public static float[] getSafeArea() {",
+                        "public static float[] getSafeArea() { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return new float[4];")
             }
+        }
+        filesMatching("**/Utils.java") {
+            filter { line: String -> line.replace("public static void hideVirtualButton() {",
+                "public static void hideVirtualButton() { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return;") }
+        }
+        filesMatching("**/CocosVideoHelper.java") {
+            filter { line: String -> line.replace("videoEventListener = null;",
+                "while (sVideoViews != null && sVideoViews.size() > 0) _removeVideoView(sVideoViews.keyAt(0)); videoEventListener = null;") }
+        }
+        filesMatching("**/JsbBridge.java") {
+            filter { line: String -> line.replace("static ICallback callback;", "static volatile ICallback callback;")
+                .replace("if(JsbBridge.callback != null)", "ICallback target = callback; if (target != null)")
+                .replace("callback.onScript(arg0, arg1);", "target.onScript(arg0, arg1);") }
         }
         filesMatching("**/CocosEditBoxActivity.java") {
             filter { line: String -> line.replace("R.string.", "R.string.cocos_sdk_") }

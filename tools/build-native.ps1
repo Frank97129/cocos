@@ -39,3 +39,9 @@ $segments
 if (!$segments -or ($segments | Where-Object { $_.Line -notmatch '0x4000\s*$' })) {
     throw 'Expected 16 KiB LOAD alignment'
 }
+$exports = & "$llvm\llvm-nm.exe" --dynamic --defined-only $library
+foreach ($method in 'create','setRunning','setSurface','resize','touch','destroy') {
+    if (!($exports -match " Java_com_cocos_lib_EmbeddedEngine_${method}$")) {
+        throw "Missing embedded JNI method $method"
+    }
+}

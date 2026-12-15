@@ -14,7 +14,13 @@ import com.cocos.lib.CocosActivity
 import com.cocos.lib.CocosHelper
 import com.cocos.lib.JsbBridge
 
-internal class GameActivity : CocosActivity() {
+internal interface GameEndpoint {
+    fun showProgress(visible: Boolean)
+    fun dispatchToGame(event: String, data: String)
+    fun endGame()
+}
+
+internal class GameActivity : CocosActivity(), GameEndpoint {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var connected = false
     private lateinit var progress: ProgressBar
@@ -40,11 +46,13 @@ internal class GameActivity : CocosActivity() {
         }
     }
 
-    fun showProgress(visible: Boolean) {
+    override fun endGame() = finish()
+
+    override fun showProgress(visible: Boolean) {
         progress.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
-    fun dispatchToGame(event: String, data: String) {
+    override fun dispatchToGame(event: String, data: String) {
         CocosHelper.runOnGameThreadAtForeground {
             if (connected) JsbBridge.sendToScript(event, data)
         }

@@ -1,8 +1,8 @@
 # Cocos Android 游戏加载 SDK
 
-`io.github.frank97129:cocos-sdk:1.0.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+`io.github.frank97129:cocos-sdk:1.1.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-AAR 内置原生引擎、Java 桥和 Bootstrap。游戏在宿主进程的独立全屏横屏 Activity 里运行，一次一个会话。退出只关闭游戏 Activity。无需 Flutter，也不提供半屏嵌入。
+直播间通过 `CocosSdk.openIn(host, container, game, listener)` 把游戏嵌入指定的 `FrameLayout`。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。原有 `open` 全屏入口仍可用。两种模式共享一个游戏会话。
 
 **接入前确认**　当前 AAR 只内置 Bootstrap 和默认引擎模块。远端仅接收与它匹配的纯资源 Asset Bundle。带自定义脚本的游戏需要先把组件编进启动工程并重建 AAR。独立游戏的完整 `data`、Web 构建、JS/JSB 补丁、APK 或 ZIP 无法直接加载。
 
@@ -26,7 +26,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.0.0")
+    implementation("io.github.frank97129:cocos-sdk:1.1.0")
 }
 ```
 
@@ -34,12 +34,25 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
 
 工程验证版本为 Kotlin 2.2.10、AGP 8.10.1、JDK 17、compileSdk 36。AAR 已声明 Activity、网络权限和混淆规则，并包含引擎依赖的 4 个 JAR。不要重复引入 Cocos、同名 GameActivity 库、`libcocos.so` 或覆盖 `assets/main.js`、`application.js`、`src/`、`jsb-adapter/`、`assets/{internal,main}/`。宿主若同时支持其他 ABI，请仅在 arm64 进程展示此入口。
 
-在前台 Activity 中调用。目录、下载及游戏回调在主线程执行。请替换域名和游戏 ID。
+## 直播间内嵌
+
+在直播间布局中放一个专用 `FrameLayout`。例如父布局为 `FrameLayout` 时，下面的容器在底部显示，高度由宿主决定。
+
+```xml
+<FrameLayout
+    android:id="@+id/gameContainer"
+    android:layout_width="match_parent"
+    android:layout_height="320dp"
+    android:layout_gravity="bottom" />
+```
+
+在前台 Activity 的布局上屏后调用，Fragment 可使用 `requireActivity()` 和自己的容器。容器需在该 Activity 的硬件加速窗口中。目录、下载及游戏回调在主线程执行。请替换域名和游戏 ID。
 
 ```kotlin
 import com.cocos.sdk.*
 
 val host = this
+val container = host.findViewById<android.widget.FrameLayout>(R.id.gameContainer)
 val listener = object : GameListener {
     override fun onProgress(game: Game, phase: Phase, percent: Int) {
         android.util.Log.d("Cocos", "$phase $percent%")
@@ -59,8 +72,8 @@ val listener = object : GameListener {
 val query = CocosSdk.listGames(host, "https://cdn.example.com/games/games.json") { result ->
     result.onSuccess { games ->
         games.find { it.id == "puzzle" }?.let { game ->
-            if (!CocosSdk.open(host, game, listener)) {
-                android.util.Log.w("Cocos", "Activity 已结束或已有游戏会话")
+            if (!CocosSdk.openIn(host, container, game, listener)) {
+                android.util.Log.w("Cocos", "请检查容器、硬件加速、页面状态和已有会话")
             }
         }
     }.onFailure { android.util.Log.e("Cocos", "读取目录失败", it) }
@@ -69,8 +82,10 @@ val query = CocosSdk.listGames(host, "https://cdn.example.com/games/games.json")
 
 - `listGames(..., cached = true)` 只读上次成功的本地目录。游戏文件也已完整缓存时可离线打开。默认联网读取目录，失败不会自动回退。
 - `prepare(context, game, onProgress = { percent -> ... }) { result -> ... }` 可独立预下载。目录和预下载返回的 `GameTask` 可在页面销毁时调用 `cancel()`，取消后不再回调。
-- 在主线程调用 `open`、`switchGame(nextGame)`、`send` 和 `close()`。前三者返回是否受理。等 `onReady` 再切换。加载期间拒绝重叠请求。切换失败保留原场景，启动失败或加载超时关闭会话。同名包更新版本请先关闭，等 `onClosed` 后再打开。
-- `open` 先在后台校验或下载，再启动 Activity。宿主可展示 `Phase.DOWNLOAD` 和 `Phase.LOAD` 两段进度。初次下载时可用 `close()` 取消。返回键、游戏侧 `closeGame()` 也会退出。监听器持有至会话结束，避免捕获短生命周期的 View。
+- `openIn` 在容器最底层添加 SDK 的游戏视图。游戏画面通过 `TextureView` 输出，触摸以容器内坐标转发。调整容器布局可改变显示区域，游戏场景自身须适配相应宽高比。直播画面、聊天、礼物和关闭按钮由宿主控制。RTC 使用置顶 SurfaceView 时需在真机检查遮挡。
+- 内嵌模式不跳转 Activity、不锁定方向、不申请音频焦点，也不接管返回键。游戏音效仍可能与直播混音，按业务需要通过宿主事件让游戏静音。宿主暂停、容器隐藏时暂停游戏，重新可见后恢复。移除容器或销毁宿主会结束会话。离开直播间时取消 `query`，并对当前房间已打开的游戏调用 `CocosSdk.close()`，只移除 SDK 自己的视图。Fragment 应在 `onDestroyView` 解绑。
+- 在主线程调用 `openIn`、`switchGame(nextGame)`、`send` 和 `close()`。前三者返回是否受理。等 `onReady` 再切换。加载期间拒绝重叠请求。切换失败保留原场景，启动失败或加载超时关闭会话。同名包更新版本请先关闭，等 `onClosed` 后再打开。
+- 宿主可展示 `Phase.DOWNLOAD` 和 `Phase.LOAD` 两段进度。初次下载时可用 `close()` 取消。游戏侧 `closeGame()` 同样会退出。监听器持有至会话结束，避免捕获短生命周期的 View。需要独立横屏全屏页面时调用 `CocosSdk.open(host, game, listener)`。
 - `CocosSdk.send(name, data)` 支持 JSON 基本类型、`JSONObject`、`JSONArray`，消息不超过 65,536 个字符。内置组件从 `Bootstrap.ts` 导入 `hostEvents`、`sendGameEvent`、`closeGame`。用 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，销毁时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
 - 按文件清单和版本缓存到 `filesDir/cocos-sdk/v1`，每次打开都复核大小和 SHA-256。旧版本保留到手动清理。关闭会话后，在主线程用 `CocosSdk.clearCache(context) { result -> ... }` 清除目录和资源缓存。
 
@@ -108,4 +123,4 @@ node --test tools/publish.test.mjs tools/bootstrap.test.mjs
 
 发布新版时先递增 `gradle.properties` 的 `cocosSdkVersion`。`:sdk:publish` 自动执行交付任务，再把 AAR、POM、Gradle 模块元数据和校验文件写入 `maven/`。将版本配置、产物和更新后的接入说明一起提交到 GitHub 的 `main`。保留旧版本目录，宿主按需更新依赖版本。仅本机联调可用 `:sdk:publishReleasePublicationToMavenLocal` 和 `mavenLocal()`。
 
-正式上线前还需在宿主最终 APK/AAB 和真机上验证包对齐、真实 CDN、游戏组件、反复进入退出、切换和前后台恢复。
+正式上线前还需在宿主最终 APK/AAB 和真机上验证包对齐、真实 CDN、游戏组件、直播视频叠层和音频共存、容器缩放与触摸、反复进入退出、切换和前后台恢复。

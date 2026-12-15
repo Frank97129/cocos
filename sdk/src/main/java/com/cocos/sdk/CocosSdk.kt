@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.widget.FrameLayout
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.LinkedBlockingQueue
@@ -76,10 +77,31 @@ object CocosSdk {
     }
 
     fun open(host: Activity, game: Game, listener: GameListener): Boolean {
+        return start(host, null, game, listener)
+    }
+
+    fun openIn(host: Activity, container: FrameLayout, game: Game, listener: GameListener): Boolean {
+        return start(host, container, game, listener)
+    }
+
+    private fun start(host: Activity, container: FrameLayout?, game: Game, listener: GameListener): Boolean {
         ui()
         if (session != null || host.isFinishing || host.isDestroyed) return false
+        if (container != null && (!container.isAttachedToWindow || !container.isHardwareAccelerated ||
+                container.windowToken != host.window.decorView.windowToken)) return false
+        val embedded = container?.let { EmbeddedGame(host) }
         val next = Session(++generation, store(host), listener)
         session = next
+        if (container != null && embedded != null) {
+            next.endpoint = embedded
+            try {
+                container.addView(embedded, 0, FrameLayout.LayoutParams(-1, -1))
+            } catch (error: RuntimeException) {
+                next.close()
+                listener.onError(game, error)
+                return false
+            }
+        }
         return next.load(game, WeakReference(host))
     }
 
@@ -102,32 +124,37 @@ object CocosSdk {
         val current = session ?: return false
         if (!current.launching || current.token != activity.intent.getLongExtra("session", -1)) return false
         current.launching = false
-        current.activity = activity
+        current.endpoint = activity
         if (current.closing) return false
         current.watch(45_000)
         return true
     }
 
-    internal fun message(activity: GameActivity, event: String, data: String?) {
+    internal fun message(endpoint: GameEndpoint, event: String, data: String?) {
         val current = session ?: return
-        if (current.activity === activity && !current.closing) current.bridge.receive(event, data)
+        if (current.endpoint === endpoint && !current.closing) current.bridge.receive(event, data)
     }
 
-    internal fun foreground(activity: GameActivity, resumed: Boolean) {
+    internal fun foreground(endpoint: GameEndpoint, resumed: Boolean) {
         val current = session ?: return
-        if (current.activity === activity && !current.closing) current.foreground(resumed)
+        if (current.endpoint === endpoint && !current.closing) current.foreground(resumed)
     }
 
-    internal fun destroyed(activity: GameActivity) {
+    internal fun failed(endpoint: GameEndpoint, error: Throwable) {
         val current = session ?: return
-        if (current.activity !== activity) return
-        current.activity = null
+        if (current.endpoint === endpoint && !current.closing) current.bridge.fail(error, true)
+    }
+
+    internal fun destroyed(endpoint: GameEndpoint) {
+        val current = session ?: return
+        if (current.endpoint !== endpoint) return
+        current.endpoint = null
         current.close()
         current.release()
     }
 
     private class Session(val token: Long, val cache: BundleStore, val listener: GameListener) {
-        var activity: GameActivity? = null
+        var endpoint: GameEndpoint? = null
         var closing = false
         var launching = false
         private var paused = false
@@ -138,9 +165,9 @@ object CocosSdk {
             if (closing) release() else bridge.fail(TimeoutException("Cocos startup or scene load timed out"), true)
         }
         val bridge: GameBridge = GameBridge(listener,
-            { event, data -> activity?.dispatchToGame(event, data) },
+            { event, data -> endpoint?.dispatchToGame(event, data) },
             { loading ->
-                activity?.showProgress(loading)
+                endpoint?.showProgress(loading)
                 watch(if (loading) 90_000 else 0)
             }, ::close)
 
@@ -169,6 +196,12 @@ object CocosSdk {
         private fun launch(host: Activity?) {
             if (host == null || host.isFinishing || host.isDestroyed) {
                 close()
+                return
+            }
+            val embedded = endpoint as? EmbeddedGame
+            if (embedded != null) {
+                watch(45_000)
+                embedded.start()
                 return
             }
             launching = true
@@ -200,8 +233,8 @@ object CocosSdk {
             bridge.stop()
             if (launching) return
             main.removeCallbacks(timeout)
-            val current = activity
-            if (current == null) release() else current.finish()
+            val current = endpoint
+            if (current == null) release() else current.endGame()
         }
 
         fun release() {

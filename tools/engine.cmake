@@ -15,7 +15,7 @@ function(configure_sdk_jni)
     set(generated "${CMAKE_CURRENT_BINARY_DIR}/JniHelper.cpp")
     file(CONFIGURE OUTPUT "${generated}" CONTENT "${updated}" @ONLY)
     list(REMOVE_ITEM sources "${helper}")
-    list(APPEND sources "${generated}")
+    list(APPEND sources "${generated}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/src/main/cpp/EmbeddedEngine.cpp")
     set_property(TARGET cocos_jni PROPERTY SOURCES "${sources}")
 endfunction()
 

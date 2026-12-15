@@ -1,6 +1,6 @@
 # Cocos Android 游戏加载 SDK
 
-[下载 Release AAR](release/cocos-sdk.aar) · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+`io.github.frank97129:cocos-sdk:1.0.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
 AAR 内置原生引擎、Java 桥和 Bootstrap。游戏在宿主进程的独立全屏横屏 Activity 里运行，一次一个会话。退出只关闭游戏 Activity。无需 Flutter，也不提供半屏嵌入。
 
@@ -8,15 +8,31 @@ AAR 内置原生引擎、Java 桥和 Bootstrap。游戏在宿主进程的独立�
 
 ## Android 接入
 
-将 `release/cocos-sdk.aar` 复制到宿主模块的 `libs/`，在该模块的 `build.gradle.kts` 中添加以下依赖。
+在宿主 `settings.gradle.kts` 的 `dependencyResolutionManagement.repositories` 中添加此 Maven 仓库。保留项目已有的 `google()` 和 `mavenCentral()`。
 
 ```kotlin
-dependencies {
-    implementation(files("libs/cocos-sdk.aar"))
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://raw.githubusercontent.com/Frank97129/cocos/main/maven") {
+            content { includeGroup("io.github.frank97129") }
+        }
+    }
 }
 ```
 
-宿主使用 Kotlin 标准库，工程验证版本为 Kotlin 2.2.10、AGP 8.10.1、JDK 17、compileSdk 36。AAR 已声明 Activity、网络权限和混淆规则，并包含引擎依赖的 4 个 JAR。不要重复引入 Cocos、同名 GameActivity 库、`libcocos.so` 或覆盖 `assets/main.js`、`application.js`、`src/`、`jsb-adapter/`、`assets/{internal,main}/`。宿主若同时支持其他 ABI，请仅在 arm64 进程展示此入口。
+在宿主模块的 `build.gradle.kts` 中按版本引入 SDK。
+
+```kotlin
+dependencies {
+    implementation("io.github.frank97129:cocos-sdk:1.0.0")
+}
+```
+
+Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK。仓库由本项目的 GitHub 仓库托管。切换到 Maven 时请移除旧的本地 AAR 依赖和 `libs/cocos-sdk.aar`，避免重复类。无法访问该仓库时，可将 [Maven 目录](maven/) 镜像到内部制品库，或单独使用[离线 AAR](release/cocos-sdk.aar)。
+
+工程验证版本为 Kotlin 2.2.10、AGP 8.10.1、JDK 17、compileSdk 36。AAR 已声明 Activity、网络权限和混淆规则，并包含引擎依赖的 4 个 JAR。不要重复引入 Cocos、同名 GameActivity 库、`libcocos.so` 或覆盖 `assets/main.js`、`application.js`、`src/`、`jsb-adapter/`、`assets/{internal,main}/`。宿主若同时支持其他 ABI，请仅在 arm64 进程展示此入口。
 
 在前台 Activity 中调用。目录、下载及游戏回调在主线程执行。请替换域名和游戏 ID。
 
@@ -72,7 +88,7 @@ node tools/publish.mjs --remote creator/build/android/remote --version 1.0.0 --b
 
 每包最多 10,000 个非空文件、单文件 128 MiB、总计 512 MiB，目录和单份配置各不超过 8 MiB。文件扩展名受白名单约束。脚本、原生模块、引擎裁剪配置或内置依赖有变化时，重新交付 AAR 并区分不同宿主版本的发布目录。
 
-## 从源码构建
+## SDK 维护者构建和发布
 
 Windows 下按本机安装位置调整 `creator/android.json`、`sdk/build.gradle.kts` 的 `cocosNative` 路径及下面的环境变量。原生编译中间文件默认写到 `D:\cocosSdk-build`，可通过 `-WorkDir` 更改。
 
@@ -85,7 +101,11 @@ if ($proc.ExitCode -ne 36) { throw "Creator export failed: $($proc.ExitCode)" }
 node "$editor\resources\resources\3d\engine\node_modules\typescript\bin\tsc" -p creator --noEmit
 node --test tools/publish.test.mjs tools/bootstrap.test.mjs
 .\tools\build-native.ps1
-.\gradlew.bat :sdk:deliver
+.\gradlew.bat :sdk:publish
 ```
 
-使用 CMake 3.22.1 和 NDK 27.0.12077973，关闭 Swappy，静态链接 C++ 运行库。构建脚本检查 ELF LOAD 段 16 KB 对齐。交付任务运行单测、Lint 并核对 AAR 内的启动资源，最终输出 `release/cocos-sdk.aar`。正式上线前还需在宿主最终 APK/AAB 和真机上验证包对齐、真实 CDN、游戏组件、反复进入退出、切换和前后台恢复。
+使用 CMake 3.22.1 和 NDK 27.0.12077973，关闭 Swappy，静态链接 C++ 运行库。构建脚本检查 ELF LOAD 段 16 KB 对齐。`:sdk:deliver` 运行单测、Lint 并核对 AAR 内的启动资源，输出 `release/cocos-sdk.aar`。
+
+发布新版时先递增 `gradle.properties` 的 `cocosSdkVersion`。`:sdk:publish` 自动执行交付任务，再把 AAR、POM、Gradle 模块元数据和校验文件写入 `maven/`。将版本配置、产物和更新后的接入说明一起提交到 GitHub 的 `main`。保留旧版本目录，宿主按需更新依赖版本。仅本机联调可用 `:sdk:publishReleasePublicationToMavenLocal` 和 `mavenLocal()`。
+
+正式上线前还需在宿主最终 APK/AAB 和真机上验证包对齐、真实 CDN、游戏组件、反复进入退出、切换和前后台恢复。

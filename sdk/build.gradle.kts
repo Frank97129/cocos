@@ -1,9 +1,16 @@
+import java.nio.file.Files
 import java.util.zip.ZipFile
 
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
+    `maven-publish`
 }
+
+group = "io.github.frank97129"
+version = providers.gradleProperty("cocosSdkVersion").get()
+val sdkArtifact = "cocos-sdk"
+val mavenDirectory = rootProject.file("maven")
 
 val engine = file(providers.gradleProperty("cocosNative")
     .orElse("D:/CocosEditor/Creator/3.8.7/resources/resources/3d/engine/native").get())
@@ -65,6 +72,7 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    publishing { singleVariant("release") }
 
     sourceSets["main"].apply {
         java.srcDir(engineSources.map { it.dir("java") })
@@ -113,6 +121,39 @@ tasks.register<Copy>("deliver") {
                 val entry = checkNotNull(aar.getEntry(path)) { "Missing $path" }
                 aar.getInputStream(entry).use { check(it.readBytes().contentEquals(asset.readBytes())) { "Stale $path" } }
             }
+        }
+    }
+}
+
+publishing {
+    repositories {
+        maven {
+            name = "distribution"
+            url = mavenDirectory.toURI()
+        }
+    }
+    publications {
+        register<MavenPublication>("release") {
+            artifactId = sdkArtifact
+            afterEvaluate { from(components["release"]) }
+            pom {
+                name.set("Cocos Android SDK")
+                description.set("Android runtime for verified Cocos Creator 3.8.7 resource bundles")
+                url.set("https://github.com/Frank97129/cocos")
+            }
+        }
+    }
+}
+
+tasks.withType<PublishToMavenRepository>().configureEach {
+    dependsOn("deliver")
+    doFirst {
+        val coordinate = publication
+        val directory = coordinate.groupId.replace('.', '/') + "/$sdkArtifact/" + coordinate.version
+        val existing = mavenDirectory.resolve("$directory/$sdkArtifact-${coordinate.version}.aar")
+        val archive = rootProject.file("release/cocos-sdk.aar")
+        check(!existing.exists() || Files.mismatch(existing.toPath(), archive.toPath()) == -1L) {
+            "Version ${coordinate.version} already exists. Increase cocosSdkVersion before publishing a changed AAR."
         }
     }
 }

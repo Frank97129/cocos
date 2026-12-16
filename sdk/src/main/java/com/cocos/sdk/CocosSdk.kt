@@ -17,7 +17,8 @@ object CocosSdk {
     private val io = SdkIo(main)
     private val usage = CacheUsage()
     @Volatile private var application: Application? = null
-    @Volatile private var options = SdkOptions()
+    @Volatile internal var options = SdkOptions()
+        private set
     private var session: Session? = null
     private var selected: GameSession? = null
     private var pendingClose: GameListener? = null

@@ -83,6 +83,29 @@ test('built Bootstrap mounts resources, relays events and releases old bundles',
   assert.deepEqual(released, ['unit', 'next']);
 });
 
+test('host queries keep business ids separate from the current scene generation', async () => {
+  const { bridge, api, messages, request, loader } = launch();
+  request(1, 'unit');
+  await tick();
+  request(2, 'next');
+  await tick();
+  const received = [];
+  const onReply = payload => received.push(JSON.stringify(payload));
+  api.hostEvents.on('HOST_EVENT', onReply);
+  api.sendGameEvent('GET_ROOM_INFO', { requestId: 'room-1' });
+  assert.deepEqual(messages.at(-1), ['GAME_EVENT', {
+    requestId: 2, name: 'GET_ROOM_INFO', data: { requestId: 'room-1' },
+  }]);
+  const reply = JSON.stringify({ name: 'GET_ROOM_INFO', data: {
+    requestId: 'room-1', ok: true, value: { roomId: 'r1' },
+  } });
+  bridge.onNative('HOST_EVENT', reply);
+  api.hostEvents.off('HOST_EVENT', onReply);
+  bridge.onNative('HOST_EVENT', reply);
+  assert.deepEqual(received, [reply]);
+  loader.onDestroy();
+});
+
 test('built Bootstrap blocks scripts, traversal and stale completions', async () => {
   const { messages, request, loader } = launch();
   request(1, 'bad');

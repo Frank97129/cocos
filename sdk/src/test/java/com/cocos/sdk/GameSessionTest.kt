@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -27,9 +28,12 @@ class GameSessionTest {
     private val actions = mutableListOf<String>()
     private val received = mutableListOf<String>()
     private val states = mutableListOf<GameState>()
+    private val replies = mutableListOf<Pair<String, JSONObject>>()
     private lateinit var callbacks: SessionEvents
     private val listener = object : GameListener {
         override fun onReady(game: Game) { received.add(game.id) }
+        override fun onGameDataError(error: GameException) { received.add("invalid") }
+        override fun onEvent(game: Game, name: String, data: Any?) { received.add(name) }
         override fun onError(game: Game, error: Throwable) { received.add("error") }
         override fun onManifestError(config: GameConfig, error: GameException) { received.add(error.code.name) }
         override fun onClosed() { received.add("closed") }
@@ -49,7 +53,13 @@ class GameSessionTest {
             return true
         }
         override fun close(events: SessionEvents) { actions.add("stop") }
-        override fun send(name: String, data: Any?) = actions.add("send " + name)
+        override fun send(name: String, data: Any?): Boolean {
+            if (data is JSONObject) {
+                if (data.toString().length > 65536) return false
+                replies.add(name to data)
+            }
+            return actions.add("send " + name)
+        }
         override fun mute(muted: Boolean) = actions.add("mute " + muted)
     }
 
@@ -76,6 +86,120 @@ class GameSessionTest {
         view.layout(0, 0, 400, 300)
         view.viewTreeObserver.dispatchOnGlobalLayout()
         flush()
+    }
+
+    private fun startGame(): Game {
+        val view = FrameLayout(host)
+        session.bind(view)
+        session.open(config("one"))
+        attach(view)
+        callbacks.onStateChanged(GameState.LOADING)
+        return game("one")
+    }
+
+    @Test fun rawGameDataOpensAndSwitchesWithoutReplacingAGameOnInvalidInput() {
+        CocosSdk.init(host.application, SdkOptions(allowedHosts = setOf("cdn.example")))
+        val view = FrameLayout(host)
+        session.bind(view)
+        val raw = JSONObject().put("gameId", "one").put("manifestUrl", config("one").manifestUrl)
+        assertTrue(session.open(raw))
+        assertTrue(session.open(config("one")))
+        attach(view)
+        callbacks.onReady(game("one"))
+        assertFalse(session.open("{"))
+        assertFalse(session.open("""{"game":null}"""))
+        assertFalse(session.open(raw.put("manifestUrl", "https://other.example/games.json")))
+        assertFalse(session.open(raw.put("manifestUrl", config("two").manifestUrl)))
+        assertEquals(listOf("one") + List(4) { "invalid" }, received)
+        assertEquals("one", session.currentGame?.id)
+        assertTrue(session.switchGame("""{"game":{"id":"two","url":"https://cdn.example/game-two.json"}}"""))
+        callbacks.onReady(game("two"))
+        assertTrue(session.switchGame(JSONObject().put("game_key", "two")
+            .put("manifest_url", config("two").manifestUrl).put("game_version", "2")))
+        assertEquals(listOf("start one", "switch two", "switch two"), actions)
+        session.release()
+        assertFalse(session.open(raw))
+        assertEquals("two", received.last())
+    }
+
+    @Test fun customGameDataParserCanAdaptTheBusinessEnvelope() {
+        CocosSdk.init(host.application, SdkOptions(gameDataParser = GameDataParser {
+            config(it.getJSONObject("payload").getString("slug"))
+        }))
+        val view = FrameLayout(host)
+        session.bind(view)
+        assertFalse(session.open("{}"))
+        assertTrue(session.open("""{"payload":{"slug":"one"}}"""))
+        attach(view)
+        assertEquals(listOf("start one"), actions)
+        assertEquals(listOf("invalid"), received)
+    }
+
+    @Test fun earlyQueriesReceiveCurrentRoomAndGameAfterReadyAndCustomEventsStillPassThrough() {
+        var user = "u1"
+        CocosSdk.init(host.application, SdkOptions(
+            getUserInfo = { JSONObject().put("id", user) }, getLanguage = { "en" }, getEnv = { "test" }
+        ))
+        val room = JSONObject().put("roomId", "r1")
+        assertTrue(session.setRoomInfo(room))
+        room.put("roomId", "r2")
+        val one = startGame()
+        callbacks.onEvent(one, "GET_ROOM_INFO", JSONObject().put("requestId", "abc"))
+        callbacks.onEvent(one, "GET_USER_INFO", null)
+        user = "u2"
+        assertTrue(replies.isEmpty())
+        callbacks.onReady(one)
+        callbacks.onEvent(one, "GET_GAME_INFO", null)
+        callbacks.onEvent(one, "GET_ENV", null)
+        callbacks.onEvent(one, "GET_LANGUAGE", null)
+        callbacks.onEvent(one, "custom", null)
+        assertEquals(listOf("one", "custom"), received)
+        assertEquals("GET_ROOM_INFO", replies.first().first)
+        assertEquals("abc", replies[0].second.getString("requestId"))
+        assertEquals("r1", replies[0].second.getJSONObject("value").getString("roomId"))
+        assertEquals("u2", replies[1].second.getJSONObject("value").getString("id"))
+        val info = replies[2].second.getJSONObject("value")
+        assertEquals("one", info.getString("id"))
+        assertFalse(info.has("bundleUrl"))
+        assertEquals("test", replies[3].second.getString("value"))
+        assertEquals("en", replies[4].second.getString("value"))
+        assertTrue(replies.all { it.second.getBoolean("ok") })
+    }
+
+    @Test fun abandonedScenesAndRoomsCannotResolveQueries() {
+        var calls = 0
+        CocosSdk.init(host.application, SdkOptions(getUserInfo = { calls++; JSONObject() }))
+        val one = startGame()
+        val old = callbacks
+        old.onEvent(one, "GET_USER_INFO", null)
+        session.switchGame(config("two"))
+        old.onReady(one)
+        val two = game("two")
+        callbacks.onReady(two)
+        callbacks.onEvent(one, "GET_USER_INFO", null)
+        session.release()
+        old.onEvent(two, "GET_USER_INFO", null)
+        assertFalse(session.setRoomInfo(JSONObject()))
+        assertEquals(0, calls)
+        assertTrue(replies.isEmpty())
+    }
+
+    @Test fun missingOversizedOrFailingProvidersReturnErrorsAndReentrantReleaseDropsReplies() {
+        CocosSdk.init(host.application, SdkOptions(
+            getUserInfo = { error("private details") },
+            getLanguage = { "x".repeat(65536) },
+            getEnv = { session.release(); "test" }
+        ))
+        val one = startGame()
+        callbacks.onReady(one)
+        for (name in listOf("GET_ROOM_INFO", "GET_USER_INFO", "GET_LANGUAGE", "GET_ENV")) {
+            callbacks.onEvent(one, name, JSONObject().put("requestId", 3))
+        }
+        assertEquals(listOf("NOT_CONFIGURED", "PROVIDER_FAILED", "RESPONSE_TOO_LARGE"),
+            replies.map { it.second.getString("error") })
+        assertTrue(replies.all { !it.second.getBoolean("ok") && it.second.getInt("requestId") == 3 })
+        assertFalse(replies.toString().contains("private details"))
+        assertEquals(GameState.RELEASED, session.state)
     }
 
     @Test fun openBeforeViewCreationOnlyStartsLatestAfterVisibleLayout() {

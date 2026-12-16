@@ -10,19 +10,40 @@ fun interface GameManifestParser {
     fun parse(json: String): JSONObject
 }
 
-data class GameConfig(
+/** Maps one room's selected game to a resource request. No network or disk work here. */
+fun interface GameDataParser {
+    fun parse(gameData: JSONObject): GameConfig
+}
+
+data class GameConfig @JvmOverloads constructor(
     val gameId: String,
     val manifestUrl: String,
     val parser: GameManifestParser? = null,
-    val cached: Boolean = false
-)
+    val cached: Boolean = false,
+    val version: String? = null,
+    val manifestJson: String? = null
+) {
+    companion object {
+        /** Accepts a manifest reference or a complete single-game publisher record. */
+        @JvmStatic fun fromJson(gameData: JSONObject): GameConfig = parseGameData(gameData)
+    }
+
+    override fun toString() = "GameConfig(gameId=$gameId, version=$version, cached=$cached, inline=${manifestJson != null})"
+}
 
 data class SdkOptions(
     val maxCacheBytes: Long = 512L * 1024 * 1024,
     val maxRetries: Int = 1,
     val allowedHosts: Set<String> = emptySet(),
+    val gameDataParser: GameDataParser? = null,
+    val getUserInfo: (() -> JSONObject?)? = null,
+    val getEnv: (() -> String?)? = null,
+    val getLanguage: (() -> String?)? = null,
     val logger: ((String) -> Unit)? = null
 ) {
+    constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, logger: ((String) -> Unit)?) :
+        this(maxCacheBytes, maxRetries, allowedHosts, gameDataParser = null, logger = logger)
+
     init {
         require(maxCacheBytes > 0 && maxRetries in 0..3)
         require(allowedHosts.none { it.isBlank() })

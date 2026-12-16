@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.widget.FrameLayout
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 
 /** One embedded game at a time. All methods must be called on the main thread. */
@@ -21,6 +22,7 @@ class GameSession internal constructor(
     private var desired: GameConfig? = null
     private var submitted: GameConfig? = null
     private var active: GameConfig? = null
+    private var roomInfo: String? = null
     private var muted: Boolean? = null
     private var epoch = 0L
     private val publishState = Runnable {
@@ -70,6 +72,44 @@ class GameSession internal constructor(
         return true
     }
 
+    /** A snapshot of the public room fields, retained across game switches in this room only. */
+    fun setRoomInfo(info: JSONObject?): Boolean {
+        if (!usable()) return false
+        val snapshot = info?.toString()
+        if (snapshot != null && snapshot.length > 60_000) {
+            roomInfo = null
+            return false
+        }
+        roomInfo = snapshot
+        return true
+    }
+
+    fun open(gameData: JSONObject): Boolean = openData { gameData }
+
+    /** Short room payloads only. Decode large publisher manifests on a worker with GameConfig.fromJson. */
+    fun open(gameData: String): Boolean = openData {
+        require(gameData.length <= 65_536) { "Room payload exceeds 65536 characters" }
+        JSONObject(gameData)
+    }
+
+    private inline fun openData(read: () -> JSONObject): Boolean {
+        if (!usable() || state == GameState.CLOSING) return false
+        val token = epoch
+        val config = try {
+            val options = CocosSdk.options
+            val data = read()
+            val parsed = options.gameDataParser?.parse(data) ?: GameConfig.fromJson(data)
+            parsed.validateReference(options)
+            parsed
+        } catch (error: Exception) {
+            // JSON exception messages can contain the full room response.
+            if (token == epoch) listener?.onGameDataError(error as? GameException ?:
+                GameException(GameErrorCode.MANIFEST, "Invalid game data (${error.javaClass.simpleName})"))
+            return false
+        }
+        return token == epoch && open(config)
+    }
+
     /** Repeated calls are idempotent. A different target switches the running game. */
     fun open(config: GameConfig): Boolean {
         if (!usable()) return false
@@ -90,6 +130,8 @@ class GameSession internal constructor(
     }
 
     fun switchGame(config: GameConfig): Boolean = open(config)
+    fun switchGame(gameData: JSONObject): Boolean = open(gameData)
+    fun switchGame(gameData: String): Boolean = open(gameData)
 
     fun send(name: String, data: Any? = null): Boolean {
         if (!usable() || state != GameState.READY || events == null) return false
@@ -113,6 +155,7 @@ class GameSession internal constructor(
         check(Looper.myLooper() == Looper.getMainLooper()) { "Call on the Android main thread" }
         if (state == GameState.RELEASED) return
         listener = null
+        roomInfo = null
         reset(notify = false)
         container.bind(null)
         host.clear()
@@ -169,6 +212,7 @@ class GameSession internal constructor(
 
     private fun switchNow(config: GameConfig) {
         val callbacks = events ?: return
+        callbacks.pendingQueries.clear()
         submitted = config
         state = GameState.RESOLVING
         if (!runtime.switch(config, callbacks)) restart()
@@ -181,6 +225,9 @@ class GameSession internal constructor(
     }
 
     private inner class Events : SessionEvents {
+        // Components may ask for data in onLoad(), before the bridge allows HOST_EVENT.
+        val pendingQueries = ArrayDeque<HostQuery>()
+
         override fun onStateChanged(state: GameState) {
             if (events !== this) return
             if (state == GameState.DOWNLOADING || state == GameState.LOADING || state == GameState.CLOSING) {
@@ -203,12 +250,30 @@ class GameSession internal constructor(
             }
             state = GameState.READY
             listener?.onReady(game)
+            while (pendingQueries.isNotEmpty() && events === this && state == GameState.READY) {
+                answer(game, pendingQueries.removeFirst())
+            }
         }
 
         override fun onEvent(game: Game, name: String, data: Any?) {
-            if (events === this && desired == submitted && game.id == submitted?.gameId) {
+            if (events !== this || desired != submitted || game.id != submitted?.gameId) return
+            if (name !in HostQuery.names) {
                 listener?.onEvent(game, name, data)
+                return
             }
+            if (state == GameState.READY && currentGame === game) answer(game, HostQuery(name, data))
+            else if (state == GameState.LOADING && pendingQueries.size < 16) {
+                pendingQueries.addLast(HostQuery(name, data))
+            }
+        }
+
+        private fun answer(game: Game, query: HostQuery) {
+            if (!usable()) return
+            val token = epoch
+            val response = query.reply(game, roomInfo, CocosSdk.options)
+            // A provider may have closed the room or selected another game synchronously.
+            if (events !== this || token != epoch || state != GameState.READY || !usable()) return
+            if (!runtime.send(query.name, response)) runtime.send(query.name, query.error("RESPONSE_TOO_LARGE"))
         }
 
         override fun onManifestError(config: GameConfig, error: GameException) {
@@ -222,6 +287,7 @@ class GameSession internal constructor(
         }
 
         private fun failed(error: Throwable, notify: (GameListener) -> Unit) {
+            pendingQueries.clear()
             val next = desired ?: return
             val closed = state == GameState.CLOSING || active == null
             if ((error as? GameException)?.code == GameErrorCode.REOPEN_REQUIRED) {

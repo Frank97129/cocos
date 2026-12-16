@@ -41,6 +41,21 @@ private val forbiddenPath = Regex("""[\\:?#%\x00-\x1f\x7f]""")
 private val builtins = setOf("main", "internal", "resources")
 private val singleGameFile = Regex("game-([A-Za-z0-9][A-Za-z0-9_-]{0,63})[.]json")
 
+internal fun validGameId(id: String) = namePattern.matches(id) && id !in builtins && id != "start-scene"
+internal fun validVersion(version: String) = versionPattern.matches(version) && !version.endsWith('.')
+
+internal fun GameConfig.validateReference(options: SdkOptions) {
+    require(validGameId(gameId)) { "Invalid game id" }
+    require(version == null || validVersion(version)) { "Invalid game version" }
+    require(manifestJson == null || !cached) { "Choose either an inline or a cached manifest" }
+    baseUrl(manifestUrl, parser != null)
+    val singleId = singleGameFile.matchEntire(manifestUrl.substringAfterLast('/'))?.groupValues?.get(1)
+    if (singleId != null && singleId != gameId) {
+        throw GameException(GameErrorCode.GAME_NOT_FOUND, "Game id must match the manifest file name")
+    }
+    options.checkHost(manifestUrl)
+}
+
 internal fun ByteArray.hex(): String = buildString(size * 2) {
     val digits = "0123456789abcdef"
     for (byte in this@hex) {
@@ -95,8 +110,8 @@ internal fun catalog(catalogUrl: String, data: ByteArray, parser: GameManifestPa
         val version = entry.string("version")
         val hash = entry.string("md5Version")
         val scene = entry.string("scene")
-        require(namePattern.matches(id) && id !in builtins && id != "start-scene" && seen.add(id)) { "Invalid game id" }
-        require(versionPattern.matches(version) && !version.endsWith('.') && hashPattern.matches(hash))
+        require(validGameId(id) && seen.add(id)) { "Invalid game id" }
+        require(validVersion(version) && hashPattern.matches(hash))
         require(entry.string("engineVersion") == ENGINE && validPath(scene) && scene.isNotBlank())
         val url = entry.string("bundleUrl")
         require(url == "$base/$version/$id") { "Unexpected bundle origin or path" }

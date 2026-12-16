@@ -5,12 +5,13 @@ import java.io.File
 
 enum class Phase { DOWNLOAD, LOAD }
 
-interface GameListener {
+fun interface GameListener {
     fun onStateChanged(state: GameState) {}
     fun onProgress(game: Game, phase: Phase, percent: Int) {}
     fun onReady(game: Game) {}
     fun onEvent(game: Game, name: String, data: Any?) {}
     fun onError(game: Game, error: Throwable)
+    fun onGameDataError(error: GameException) {}
     fun onManifestError(config: GameConfig, error: GameException) {}
     fun onClosed() {}
 }
@@ -94,9 +95,16 @@ internal class GameBridge(
         }
         if (raw != null && raw.length > 65536) return
         val message = runCatching { JSONObject(raw ?: "{}") }.getOrNull() ?: return
+        val tag = message.opt("requestId")
+        val origin = when {
+            tag is Long || tag is Int -> (tag as Number).toLong()
+            // Bootstrap always tags session events. Older direct callers may omit the event tag.
+            tag == null && listener !is SessionEvents && (event == "GAME_EVENT" || event == "CLOSE_GAME") ->
+                if (sent) requestId else activeId
+            else -> return
+        }
         when (event) {
             "CLOSE_GAME", "GAME_EVENT" -> {
-                val origin = message.optLong("requestId", if (sent) requestId else activeId)
                 val game = when {
                     sent && origin == requestId -> pending
                     !sent && origin == activeId -> active
@@ -110,7 +118,7 @@ internal class GameBridge(
             }
             "GAME_READY", "GAME_ERROR", "PROGRESS" -> {
                 val game = pending ?: return
-                if (!sent || message.optLong("requestId", -1) != requestId) return
+                if (!sent || origin != requestId) return
                 when (event) {
                     "GAME_ERROR" -> fail(IllegalStateException(message.optString("message", "Scene load failed")))
                     "GAME_READY" -> {

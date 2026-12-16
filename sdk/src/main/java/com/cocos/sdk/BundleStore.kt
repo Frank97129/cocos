@@ -127,7 +127,16 @@ internal class BundleStore(
         return file
     }
 
-    fun list(url: String, cached: Boolean, task: GameTask, parser: GameManifestParser? = null): List<Game> {
+    fun list(url: String, cached: Boolean, task: GameTask, parser: GameManifestParser? = null): List<Game> =
+        readCatalog(url, cached, task, parser) { it }
+
+    private fun <T> readCatalog(
+        url: String,
+        cached: Boolean,
+        task: GameTask,
+        parser: GameManifestParser?,
+        select: (List<Game>) -> T
+    ): T {
         task.checkActive()
         baseUrl(url, parser != null)
         options.checkHost(url)
@@ -140,7 +149,8 @@ internal class BundleStore(
         if (cached) target.inputStream().use(read) else fetch(url, task, read)
         task.checkActive()
         val bytes = output.toByteArray()
-        val result = catalog(url, bytes, parser)
+        // Check the requested game and version before replacing the last usable offline copy.
+        val result = select(catalog(url, bytes, parser))
         task.checkActive()
         if (!cached) {
             val temp = File(root, "catalog.tmp")
@@ -158,9 +168,19 @@ internal class BundleStore(
     }
 
     fun resolve(config: GameConfig, task: GameTask): Game {
-        val games = list(config.manifestUrl, config.cached, task, config.parser)
-        return games.firstOrNull { it.id == config.gameId }
-            ?: throw GameException(GameErrorCode.GAME_NOT_FOUND, "Game not found in manifest")
+        task.checkActive()
+        config.validateReference(options)
+        fun select(games: List<Game>): Game {
+            task.checkActive()
+            val game = games.firstOrNull { it.id == config.gameId }
+                ?: throw GameException(GameErrorCode.GAME_NOT_FOUND, "Game not found in manifest")
+            require(config.version == null || game.version == config.version) { "Unexpected game version" }
+            return game
+        }
+        val inline = config.manifestJson
+            ?: return readCatalog(config.manifestUrl, config.cached, task, config.parser, ::select)
+        require(inline.length <= MAX_JSON) { "Inline manifest exceeds 8 MiB" }
+        return select(catalog(config.manifestUrl, inline.toByteArray(), config.parser))
     }
 
     fun prepare(game: Game, task: GameTask, forSession: Boolean = false, progress: (Int) -> Unit): File {

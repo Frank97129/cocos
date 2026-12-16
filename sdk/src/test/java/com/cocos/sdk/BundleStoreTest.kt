@@ -46,6 +46,71 @@ class BundleStoreTest {
         bytes.inputStream().use(consume)
     }
 
+    @Test fun roomReferencesAndCreatorBundleNames() {
+        val expected = GameConfig("unit", "$base/game-unit.json")
+        val short = JSONObject().put("game", JSONObject().put("id", "unit").put("url", expected.manifestUrl))
+        assertEquals(expected, GameConfig.fromJson(short))
+        val bundle = JSONObject().put("manifest_url", url).put("game_version", "1.0")
+            .put("cocos_engine_version", ENGINE)
+        val business = JSONObject().put("game_id", 17).put("game_key", "unit")
+            .put("game_conf", JSONObject().put("bundle", bundle))
+        val cache = BundleStore(root, source)
+        val request = GameConfig.fromJson(business)
+        assertEquals(GameConfig("unit", url, version = "1.0"), request)
+        assertEquals(game.cacheKey, cache.resolve(request, GameTask()).cacheKey)
+        bundle.put("game_version", "1.1")
+        assertThrows(IllegalArgumentException::class.java) { cache.resolve(GameConfig.fromJson(business), GameTask()) }
+        bundle.remove("manifest_url")
+        bundle.put("bundle_url", "$base/1.0/unit")
+        assertThrows(IllegalArgumentException::class.java) { GameConfig.fromJson(business) }
+        bundle.put("manifest_url", url).put("cocos_engine_version", "3.6.2")
+        assertThrows(IllegalArgumentException::class.java) { GameConfig.fromJson(business) }
+    }
+
+    @Test fun unexpectedVersionDoesNotReplaceOfflineCatalog() {
+        var payload = data()
+        val cache = BundleStore(root, Source { _, _, consume -> payload.inputStream().use(consume) })
+        val expected = GameConfig("unit", url, version = "1.0")
+        cache.resolve(expected, GameTask())
+        payload = data(entry.put("version", "2.0").put("bundleUrl", "$base/2.0/unit"))
+        assertThrows(IllegalArgumentException::class.java) { cache.resolve(expected, GameTask()) }
+        assertEquals("1.0", cache.resolve(expected.copy(cached = true), GameTask()).version)
+    }
+
+    @Test fun inlineManifestIsIsolatedAndReusesTheOrdinaryVerifiedCache() {
+        val data = entry.put("token", "private")
+        data.getJSONArray("files").getJSONObject(0).put("extra", "private")
+        val request = GameConfig.fromJson(data)
+        assertEquals(GameConfig.fromJson(entry), request)
+        assertFalse(request.manifestJson!!.contains("private"))
+        assertFalse(request.toString().contains("sha256"))
+        data.getJSONArray("files").getJSONObject(0).put("path", "../bad")
+        val cache = BundleStore(root, source, SdkOptions(allowedHosts = setOf("cdn.example.org")))
+        val selected = cache.resolve(request, GameTask())
+        assertEquals(game.cacheKey, selected.cacheKey)
+        assertEquals(0, hits)
+        assertFalse(root.exists())
+        val folder = cache.prepare(selected, GameTask()) {}
+        assertEquals(folder, cache.prepare(game, GameTask()) {})
+        assertEquals(files.size, hits)
+        assertThrows(CancellationException::class.java) { cache.resolve(request, GameTask().also { it.cancel() }) }
+    }
+
+    @Test fun inlineManifestCannotBypassOriginFileOrEngineRules() {
+        val cache = BundleStore(root, source, SdkOptions(allowedHosts = setOf("cdn.example.org")))
+        fun rejected(item: JSONObject) {
+            assertThrows(IllegalArgumentException::class.java) { cache.resolve(GameConfig.fromJson(item), GameTask()) }
+        }
+        rejected(entry.put("bundleUrl", "https://other.example/1.0/unit"))
+        rejected(entry.put("manifestUrl", "$base/elsewhere/game-unit.json"))
+        rejected(entry.put("bundleUrl", "http://cdn.example.org/assets/1.0/unit"))
+        rejected(entry.put("engineVersion", "3.6.2"))
+        rejected(entry.also { it.getJSONArray("files").getJSONObject(1).put("path", "import/code.js") })
+        rejected(entry.also { it.getJSONArray("files").getJSONObject(1).put("sha256", "z".repeat(64)) })
+        rejected(entry.also { it.getJSONArray("files").getJSONObject(1).put("size", Long.MAX_VALUE) })
+        assertEquals(0, hits)
+    }
+
     @Test fun downloadOfflineReuseRepairAndClear() {
         val cache = BundleStore(root, source)
         val selected = cache.list(url, false, GameTask()).single()

@@ -1,8 +1,15 @@
 # Cocos Android 游戏加载 SDK
 
-`io.github.frank97129:cocos-sdk:1.3.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+`io.github.frank97129:cocos-sdk:1.4.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-直播间通过 `CocosSdk.createSession(activity, gameContainer, listener)` 创建内嵌会话，调用 `session.open(config)` 打开或切换游戏。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。
+有游戏的房间才创建会话。将接口返回的 `game` 对象直接交给 SDK，游戏显示在直播间指定的 FrameLayout 里。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。
+
+```kotlin
+val session = CocosSdk.createSession(this, gameContainer, listener)
+session.open(gameData)             // JSONObject 或短 JSON 字符串
+session.switchGame(nextGameData)   // 同房间换游戏，沿用容器和监听器
+session.release()                  // 离房时调用
+```
 
 **接入前确认**　当前 AAR 只内置 Bootstrap 和默认引擎模块。远端仅接收与它匹配的纯资源 Asset Bundle。带自定义脚本的游戏需要先把组件编进启动工程并重建 AAR。独立游戏的完整 `data`、Web 构建、JS/JSB 补丁、APK 或 ZIP 无法直接加载。
 
@@ -26,7 +33,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.3.0")
+    implementation("io.github.frank97129:cocos-sdk:1.4.0")
 }
 ```
 
@@ -36,18 +43,19 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
 
 ## 每个房间只显示一个游戏
 
-宿主决定当前房间是否有游戏、何时换游戏和容器大小。SDK 进程内只允许一个活动会话。游戏选择列表由业务管理，SDK 只接收当前选中的游戏。房间业务 JSON 可以任意命名，例如有游戏时返回
+宿主决定当前房间是否有游戏、何时换游戏和容器大小。SDK 进程内只允许一个活动会话。游戏选择列表由业务管理，SDK 只接收当前选中的游戏。推荐房间接口返回如下结构。
 
 ```json
 {
   "game": {
     "id": "slot",
-    "url": "https://cdn.example.com/games/game-slot.json"
+    "url": "https://cdn.example.com/games/game-slot.json",
+    "version": "1.0.0"
   }
 }
 ```
 
-无游戏时可返回 `{"game":null}`。只处理当前选中的房间。进房和 IM 更新都先核对房间 ID，避免旧房的网络响应被当成新房的配置。
+`id` 为 Creator 包名，`url` 指向发布工具生成的 HTTPS 清单。`version` 可省略。提供时必须与清单一致，版本变化会触发重新检查，同一版本重复下发会去重。资源文件按清单和 SHA-256 校验复用。无游戏时可返回 `{"game":null}`。进房和 IM 更新都先核对当前房间 ID，避免把旧房响应传给新房间。
 
 ### VoiceView 创建后再打开
 
@@ -61,17 +69,18 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
     android:layout_gravity="bottom" />
 ```
 
-以下片段放在宿主 Activity 中。每次进房只创建一个 GameSession，Activity 可以复用同一个 GameListener。示例域名需替换。
+以下片段放在宿主 Activity 中。每个有游戏的房间创建一个 GameSession，Activity 可以复用同一个 GameListener。只关心已定位游戏的运行错误时，也可简写为 `CocosSdk.createSession(this, gameContainer) { game, error -> android.util.Log.e("Cocos", game.id, error) }`。正式接入建议一并处理配置和清单错误。
 
 ```kotlin
 import android.widget.FrameLayout
 import com.cocos.sdk.*
+import org.json.JSONObject
 
 private var session: GameSession? = null
 
 private val listener = object : GameListener {
-    override fun onReady(game: Game) {
-        session?.send("language", "zh-CN")
+    override fun onGameDataError(error: GameException) {
+        android.util.Log.e("Cocos", "房间游戏配置无效 ${error.code}")
     }
     override fun onManifestError(config: GameConfig, error: GameException) {
         android.util.Log.e("Cocos", "启动失败 ${error.code}", error)
@@ -81,12 +90,19 @@ private val listener = object : GameListener {
     }
 }
 
-// 当前房间首次拿到游戏容器及配置时调用
-private fun openGame(gameContainer: FrameLayout, id: String, url: String) {
+// 仅在当前房间的 VoiceView 已就绪时调用，gameData 取 room.optJSONObject("game")
+private fun showGame(gameContainer: FrameLayout, roomId: String, gameData: JSONObject?) {
+    if (gameData == null) {
+        session?.close()
+        gameContainer.visibility = android.view.View.GONE
+        return
+    }
     val current = session ?: CocosSdk.createSession(this, gameContainer, listener)
         .also { session = it }
+    current.bind(gameContainer) // 容器重建时重新绑定，同一容器会自动去重
+    current.setRoomInfo(JSONObject().put("roomId", roomId)) // 可选，只提供公开字段
     gameContainer.visibility = android.view.View.VISIBLE
-    current.open(GameConfig(gameId = id, manifestUrl = url))
+    current.open(gameData)
 }
 
 // 离房、切换房间或销毁页面时调用
@@ -96,11 +112,11 @@ private fun leaveRoom() {
 }
 ```
 
-`createSession` 只创建会话。**`session.open(config)` 表示在当前容器里显示 config 指定的游戏**，不会打开新页面。首次打开会异步读取清单、校验缓存、补齐资源并加载场景。返回 true 表示已受理，等 `onReady` 后再发送业务消息。
+`createSession` 只创建会话。`session.open(gameData)` 在当前容器里显示游戏，不打开新页面。返回 true 表示已受理，首次打开会异步读取清单、校验缓存、补齐资源并加载场景。等 `onReady` 后再主动发送业务消息。无效的房间数据返回 false 并触发 `onGameDataError`，不会替换正在显示的游戏。已释放或正在关闭的会话拒绝新请求。
 
 | 情况 | 调用 |
 | --- | --- |
-| 同一房间切换游戏 | `session?.open(nextConfig)` 或 `session?.switchGame(nextConfig)`，二者等效 |
+| 同一房间切换游戏 | `session?.open(nextGameData)` 或 `session?.switchGame(nextGameData)`，二者等效 |
 | 同一个配置反复下发 | 自动去重。需要强制重读相同地址的清单时，先 close 再 open |
 | 只关闭游戏，暂时留在房内 | `session?.close()`，可再次 open |
 | VoiceView 在本房间重建 | `session?.bind(newContainer)`，旧容器可以调用 `session?.unbind(oldContainer)` |
@@ -116,13 +132,85 @@ private fun leaveRoom() {
 - `session.send(name, data)` 支持 JSON 基本类型、JSONObject、JSONArray，消息不超过 65,536 个字符。游戏组件从 Bootstrap.ts 导入 `hostEvents`、`sendGameEvent`、`closeGame`，通过 `hostEvents.on('HOST_EVENT', handler, this)` 接收 `{name,data}`，禁用时调用对应的 `off`。不要覆盖 `native.bridge.onNative`。
 - 内嵌通过 TextureView 显示，不锁定方向、不申请音频焦点、不接管返回键。游戏需要适配容器，直播画面叠层和触摸需在真机验证。
 
-### 已使用 1.2.0 的项目
+### 从旧版本升级
+
+1.3.0 的 `session.open(GameConfig("slot", url))`、`switchGame(config)` 等源码可继续使用。升级时请重新编译依赖 SDK 的模块。1.4.0 开始 GameSession 自动处理下方五个保留事件名，原先自行处理这些同名事件的宿主需迁移到对应配置。
 
 原来的 `CocosSdk.openIn(activity, container, config, listener)`、`CocosSdk.switchGame(next, listener)`、`CocosSdk.close(listener)` 仍可使用，需要已挂载的容器和每次进房独立的监听器。使用 GameSession 后请在对应会话上操作，避免和全局接口混用。全屏入口仍为 `CocosSdk.open(activity, config, listener)`。
 
+## 游戏主动获取宿主参数
+
+应用级配置可放在 Application 的 `onCreate`。调用 `init` 不会联网或启动引擎。只使用应用级数据源，避免在全局回调里持有 Activity、View 或房间对象。若要修改选项，先关闭所有游戏和等待中的会话。
+
+```kotlin
+CocosSdk.init(application = this, options = SdkOptions(
+    allowedHosts = setOf("cdn.example.com"),
+    getUserInfo = { JSONObject().put("uid", "u123") },
+    getEnv = { "test" },
+    getLanguage = { "zh-CN" }
+))
+```
+
+游戏组件通过 Bootstrap 导出的 `sendGameEvent` 发起查询。SDK 使用同名 `HOST_EVENT` 回复。只有以下五个名称由 GameSession 自动处理，其他业务消息继续交给 `listener.onEvent`。
+
+| 事件名 | 成功时的 `data.value` |
+| --- | --- |
+| `GET_GAME_INFO` | 当前已加载游戏的 `id`、`title`、`version`、`scene`、`engineVersion` |
+| `GET_USER_INFO` | `getUserInfo` 返回的公开用户字段 |
+| `GET_ROOM_INFO` | 当前 `session.setRoomInfo(json)` 保存的快照，最多 60,000 个字符。传 null 清空，离房 release 时自动清空 |
+| `GET_ENV` | `getEnv` 返回的环境名 |
+| `GET_LANGUAGE` | `getLanguage` 返回的语言代码，默认使用系统语言标签 |
+
+示例放在游戏组件中。先注册监听，再发送请求。组件禁用时解除监听。下方的 `requestId` 是自选的业务标识，建议使用 128 字符以内的字符串。Bootstrap 会独立管理场景编号。
+
+```ts
+// 在文件顶部从启动工程的 Bootstrap.ts 导入 hostEvents 和 sendGameEvent。
+// 以下方法写在组件类内。
+private onHostEvent(message: { name: string, data: any }) {
+    if (message.name !== 'GET_ROOM_INFO' || message.data?.requestId !== 'room-1') return;
+    if (message.data.ok) {
+        const roomId = message.data.value.roomId;
+        // 使用 roomId 初始化当前房间
+    } else {
+        console.warn(message.data.error);
+    }
+}
+
+onEnable() {
+    hostEvents.on('HOST_EVENT', this.onHostEvent, this);
+    sendGameEvent('GET_ROOM_INFO', { requestId: 'room-1' });
+}
+
+onDisable() {
+    hostEvents.off('HOST_EVENT', this.onHostEvent, this);
+}
+```
+
+- 成功回复形如 `{"name":"GET_ROOM_INFO","data":{"requestId":"room-1","ok":true,"value":{"roomId":"r1"}}}`。未配置、回调异常、回复过大时返回 `ok:false` 和 `error`，依次为 `NOT_CONFIGURED`、`PROVIDER_FAILED`、`RESPONSE_TOO_LARGE`。
+- 场景加载中最多暂存 16 个查询，等场景就绪后回复。切换或退出时丢弃失效查询。查询回调在主线程同步读取，请只读取内存中的公开数据，避免联网或返回登录凭证、签名密钥、完整房间响应。
+- 游戏退出调用 Bootstrap 的 `closeGame()`。游戏想请求切换时可发送自定义事件，由宿主确认该房间允许的游戏后调用 `session.switchGame(nextGameData)`。场景切换和关闭使用 SDK 内置协议。
+
+## 对接不同的房间 JSON
+
+- 默认支持 `JSONObject` 或最多 65,536 个字符的 JSON 字符串。可传单个游戏对象，或带非空 `game` 的外层对象。包名可用 `game_key`、`gameId`、`id`、`game_id` 字符串，按此顺序选择。清单地址支持 `manifestUrl`、`manifest_url`、`gameUrl`、`game_url`、`url`。
+- 兼容 `game_key` 配合 `game_conf.bundle.manifest_url` 和可选的 `game_version`。只有 `bundle_url` 和 `md5_version` 无法校验资源，需要补充清单地址或完整文件记录。旧引擎的包需要按 Creator 3.8.7 重新导出。
+- 也可传发布工具生成的完整单游戏对象。SDK 按 `bundleUrl` 推导清单所在目录并校验资源，省去额外的清单请求。此方式只缓存已校验的资源，重新打开时仍需传入完整清单。文件较多时请在工作线程调用 `val config = GameConfig.fromJson(JSONObject(raw))`，回到主线程调用 `session.open(config)`，避免在界面线程复制长文件列表。
+
+房间接口结构不同，可以把下面的映射加入同一次 `SdkOptions` 配置。配置了 `gameDataParser` 后，会话的 JSON 入口会将原始对象交给它。直接传 `GameConfig` 不经过该映射。解析器运行在主线程，只做字段读取。
+
+```kotlin
+val options = SdkOptions(
+    allowedHosts = setOf("cdn.example.com"),
+    gameDataParser = GameDataParser { raw ->
+        val item = raw.getJSONObject("payload")
+        GameConfig(gameId = item.getString("slug"), manifestUrl = item.getString("manifest"))
+    }
+)
+```
+
 ## 清单适配、预加载与缓存
 
-房间接口的数据结构由宿主映射到 `GameConfig`。发布工具生成的 `game-slot.json` 直接包含一项游戏对象，文件名、对象 id 和 gameId 必须一致。旧版 `games.json` 仍支持按 gameId 选取。新增无关字段不影响解析。
+发布工具生成的 `game-slot.json` 直接包含一项游戏对象，文件名、对象 id 和 gameId 必须一致。旧版 `games.json` 仍支持按 gameId 选取。新增无关字段不影响解析。
 
 若 CDN 上的清单也变了，例如 `payload.item` 包含游戏对象，且 `id` 改名为 `game_key`，可在宿主提供适配器，SDK 继续执行相同的安全校验。
 
@@ -136,16 +224,7 @@ val config = GameConfig("slot", "https://cdn.example.com/games/slot-v2.json", pa
 
 解析器在 IO 线程运行，返回标准的单游戏对象或包含 `games` 数组的对象。请勿持有页面。单游戏对象要求有 `id`、`title`、`version`、`engineVersion`、`scene`、`md5Version`、`bundleUrl`、`files`。文件记录包含相对路径 `path`、字节数 `size` 和 64 位小写 `sha256`。资源地址必须为清单同级的 `<版本>/<id>`。适配器可使用自定义 .json 文件名，不能跳过路径、扩展名、大小、引擎和文件摘要校验。缓存按 URL 保存原始清单，离线读取时仍传同一个解析器。
 
-可选配置在 Application 的 onCreate 中调用，不会启动引擎或联网。上线时建议限定自有域名。日志回调可能运行在工作线程，请使用应用级对象。
-
-```kotlin
-CocosSdk.init(this, SdkOptions(
-    allowedHosts = setOf("cdn.example.com"),
-    maxCacheBytes = 512L * 1024 * 1024,
-    maxRetries = 1,
-    logger = { android.util.Log.d("Cocos", it) }
-))
-```
+缓存预算 `maxCacheBytes` 默认 512 MiB，可在 `SdkOptions` 中调整。上线时建议用 `allowedHosts` 限定自有域名。日志回调 `logger` 可能运行在工作线程，请使用应用级对象。
 
 - `CocosSdk.preload(config) { result -> ... }` 返回可取消的 GameTask，成功得到已缓存的 Game。预加载不会启动引擎，离开页面时调用 `task.cancel()`。未调用 init 时可用 `preload(context, config)` 和 `clearCache(context) { ... }`。
 - 默认联网检查清单，`config.copy(cached = true)` 只读取本地清单。游戏文件也已完整缓存时才可离线打开。网络中断或暂时性 HTTP 错误按文件有限重试，默认重试 1 次，可设 0 到 3 次。校验失败不重试。

@@ -67,6 +67,24 @@ class GameBridgeTest {
         assertTrue(bridge.begin(second))
     }
 
+    @Test fun sessionQueriesRequireTheExactSceneGenerationEvenDuringSwitch() {
+        val owner = object : SessionEvents, GameListener by listener {}
+        val bridge = GameBridge(owner, { _, _ -> }, {}, { received.add("close") })
+        bridge.receive("READY", null)
+        bridge.begin(first)
+        bridge.installed(File("first").absoluteFile)
+        bridge.receive("GAME_READY", """{"requestId":1}""")
+        bridge.begin(second)
+        bridge.installed(File("second").absoluteFile)
+        bridge.receive("CLOSE_GAME", "{}")
+        bridge.receive("GAME_EVENT", """{"name":"GET_USER_INFO"}""")
+        bridge.receive("GAME_EVENT", """{"name":"GET_USER_INFO","requestId":1}""")
+        bridge.receive("GAME_EVENT", """{"name":"GET_USER_INFO","requestId":2.5}""")
+        bridge.receive("GAME_EVENT", """{"name":"GET_ROOM_INFO","requestId":2}""")
+        bridge.receive("GAME_READY", """{"requestId":2}""")
+        assertEquals(listOf("first", "GET_ROOM_INFO=null", "second"), received)
+    }
+
     @Test fun independentSessionsDropLateMessages() {
         repeat(100) {
             val bridge = bridge()

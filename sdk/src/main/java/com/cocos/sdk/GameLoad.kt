@@ -10,7 +10,7 @@ internal class GameLoad(
     private val download: (Game, (Int) -> Unit, (Result<File>) -> Unit) -> GameTask,
     private val launch: () -> Unit,
     dispatch: (String, String) -> Unit,
-    private val progress: (Boolean) -> Unit,
+    private val onSceneLoading: (Boolean) -> Unit,
     private val finish: () -> Unit
 ) {
     var state = GameState.IDLE
@@ -32,7 +32,7 @@ internal class GameLoad(
             usage.pending = null
             state = if (bridge.active == null) GameState.IDLE else GameState.READY
         }
-        progress(loading)
+        onSceneLoading(loading)
     }
 
     private fun begin(replaceInitial: Boolean = false): Boolean {

@@ -4,18 +4,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.KeyEvent
-import android.view.View
-import android.widget.FrameLayout
-import android.widget.ProgressBar
 import android.window.OnBackInvokedDispatcher
 import com.cocos.lib.CocosActivity
 import com.cocos.lib.CocosHelper
 import com.cocos.lib.JsbBridge
 
 internal interface GameEndpoint {
-    fun showProgress(visible: Boolean)
     fun dispatchToGame(event: String, data: String)
     fun endGame()
 }
@@ -23,7 +18,6 @@ internal interface GameEndpoint {
 internal class GameActivity : CocosActivity(), GameEndpoint {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var connected = false
-    private lateinit var progress: ProgressBar
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(null)
@@ -37,8 +31,6 @@ internal class GameActivity : CocosActivity(), GameEndpoint {
                 if (connected && !isFinishing) CocosSdk.message(this, event, data)
             }
         }
-        progress = ProgressBar(this)
-        addContentView(progress, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
                 CocosSdk.close()
@@ -47,10 +39,6 @@ internal class GameActivity : CocosActivity(), GameEndpoint {
     }
 
     override fun endGame() = finish()
-
-    override fun showProgress(visible: Boolean) {
-        progress.visibility = if (visible) View.VISIBLE else View.GONE
-    }
 
     override fun dispatchToGame(event: String, data: String) {
         CocosHelper.runOnGameThreadAtForeground {

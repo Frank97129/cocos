@@ -2,7 +2,7 @@
 
 Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-**1.5.0** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
+**1.5.1** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
 
 ## 用一个 JSON 地址打开游戏
 
@@ -15,7 +15,9 @@ CocosSdk.init(this, SdkOptions(
 ))
 ```
 
-`showSplashScreen` 默认是 `true`。设为 `false` 会跳过新引擎启动时的 Creator 标志。两种启动方式都生效，加载进度、游戏内的过场和 Android 系统启动画面不受影响。已有会话时请勿再次初始化。
+`showSplashScreen` 默认是 `true`。设为 `false` 会跳过新引擎启动时的 Creator 标志。两种启动方式都生效，游戏内的过场和 Android 系统启动画面不受影响。已有会话时请勿再次初始化。
+
+SDK 静默下载和校验，嵌入房间时会等文件就绪后再添加游戏画面。嵌入和全屏模式均不显示 SDK 转圈或进度条。`onProgress` 仍分别上报下载和场景加载进度。游戏可以在入口场景中自行展示专属加载界面。
 
 ```kotlin
 val session = CocosSdk.createSession(activity, gameContainer, listener)
@@ -99,7 +101,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.5.0")
+    implementation("io.github.frank97129:cocos-sdk:1.5.1")
 }
 ```
 

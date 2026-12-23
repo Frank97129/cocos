@@ -1,0 +1,76 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.frank97129",
+    "module": "cocos-sdk",
+    "version": "1.5.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.11.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.2.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "cocos-sdk-1.5.1.aar",
+          "url": "cocos-sdk-1.5.1.aar",
+          "size": 12385574,
+          "sha512": "0ce4b57685ab210b7ec0ce8c841def8b22bff85af0dbd925703ed2b7649e9366dabd53f126bf8d3f990018eaeadfe97df966c34697b0f0add84ca5e7552f5ee2",
+          "sha256": "f6a0d1ab0604ab30bbc29bdda1c25b420597dacabd070d731cc25902025eb565",
+          "sha1": "6724da2d79195e73ff390d6816e2a0ebe3d0937d",
+          "md5": "37cfe50e3fa57f3b47efad54872f2716"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.2.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "cocos-sdk-1.5.1.aar",
+          "url": "cocos-sdk-1.5.1.aar",
+          "size": 12385574,
+          "sha512": "0ce4b57685ab210b7ec0ce8c841def8b22bff85af0dbd925703ed2b7649e9366dabd53f126bf8d3f990018eaeadfe97df966c34697b0f0add84ca5e7552f5ee2",
+          "sha256": "f6a0d1ab0604ab30bbc29bdda1c25b420597dacabd070d731cc25902025eb565",
+          "sha1": "6724da2d79195e73ff390d6816e2a0ebe3d0937d",
+          "md5": "37cfe50e3fa57f3b47efad54872f2716"
+        }
+      ]
+    }
+  ]
+}

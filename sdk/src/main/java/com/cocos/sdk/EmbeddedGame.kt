@@ -6,14 +6,12 @@ import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.ProgressBar
 import com.cocos.lib.CocosHelper
 import com.cocos.lib.EmbeddedEngine
 import com.cocos.lib.JsbBridge
@@ -22,17 +20,10 @@ internal class EmbeddedGame(private val host: Activity) : FrameLayout(host), Gam
     TextureView.SurfaceTextureListener, Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private val texture = TextureView(host)
-    private val progress = ProgressBar(host)
     private var surface: Surface? = null
     private var engine: EmbeddedEngine? = null
     @Volatile private var closed = false
     private val lifecycle = EmbeddedLifecycle(::resumeEngine, { engine?.pause() })
-
-    init {
-        texture.surfaceTextureListener = this
-        addView(texture, LayoutParams(-1, -1))
-        addView(progress, LayoutParams(-2, -2, Gravity.CENTER))
-    }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!lifecycle.running) return false
@@ -61,7 +52,11 @@ internal class EmbeddedGame(private val host: Activity) : FrameLayout(host), Gam
     }
 
     fun start() {
+        if (closed || lifecycle.installed) return
+        // Keep the room visible until the verified bundle is ready to launch.
         lifecycle.installed = true
+        texture.surfaceTextureListener = this
+        addView(texture, LayoutParams(-1, -1))
         update()
     }
 
@@ -122,10 +117,6 @@ internal class EmbeddedGame(private val host: Activity) : FrameLayout(host), Gam
     }
 
     override fun onSurfaceTextureUpdated(source: SurfaceTexture) = Unit
-
-    override fun showProgress(visible: Boolean) {
-        progress.visibility = if (visible) View.VISIBLE else View.GONE
-    }
 
     override fun dispatchToGame(event: String, data: String) {
         CocosHelper.runOnGameThreadAtForeground {

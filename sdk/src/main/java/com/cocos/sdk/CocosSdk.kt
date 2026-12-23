@@ -303,10 +303,7 @@ object CocosSdk {
                 }
             }, ::launch,
             { event, data -> endpoint?.dispatchToGame(event, data) },
-            { loading ->
-                endpoint?.showProgress(loading)
-                watch(if (loading) 90_000 else 0)
-            }, { close() })
+            { loading -> watch(if (loading) 90_000 else 0) }, { close() })
         val bridge get() = load.bridge
         val closing get() = load.state == GameState.CLOSING
         private val timeout = Runnable {

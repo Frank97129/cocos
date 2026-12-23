@@ -2,6 +2,8 @@ package com.cocos.sdk
 
 import android.app.Activity
 import android.os.Looper
+import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
 import org.json.JSONObject
@@ -74,6 +76,26 @@ class GameSessionTest {
         host.setContentView(root)
         session = GameSession(host, listener, runtime)
         flush()
+    }
+
+    @Test fun embeddedDownloadLeavesRoomVisibleAndInteractiveUntilStart() {
+        val game = EmbeddedGame(host)
+        assertNull(game.background)
+        assertEquals(0, game.childCount)
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 10f, 10f, 0)
+        try {
+            assertFalse(game.dispatchTouchEvent(down))
+        } finally {
+            down.recycle()
+        }
+
+        // Keep the view detached so no native surface or engine is created.
+        game.start()
+        val texture = game.getChildAt(0)
+        assertTrue(texture is TextureView)
+        game.start()
+        assertEquals(1, game.childCount)
+        assertSame(texture, game.getChildAt(0))
     }
 
     @Test fun engineCanReadSplashChoiceBeforeTheFirstScene() {

@@ -15,6 +15,7 @@ class GameLoadTest {
     private val usage = CacheUsage()
     private val owner = object : GameListener {
         override fun onReady(game: Game) { events.add(game.id) }
+        override fun onEvent(game: Game, name: String, data: Any?) { events.add(name) }
         override fun onProgress(game: Game, phase: Phase, percent: Int) { events.add("progress $percent") }
         override fun onError(game: Game, error: Throwable) { events.add((error as GameException).code.name) }
         override fun onManifestError(config: GameConfig, error: GameException) { events.add(error.code.name) }
@@ -176,6 +177,40 @@ class GameLoadTest {
         assertEquals(GameState.READY, load.state)
         assertEquals(game("one").cacheKey, usage.active)
         assertNull(usage.pending)
+    }
+
+    @Test fun oldSceneCannotDeliverEventsOrCloseAReplacementDuringResolutionOrDownload() {
+        ready()
+        fun oldEvents() {
+            load.bridge.receive("GAME_EVENT", """{"requestId":1,"name":"score"}""")
+            load.bridge.receive("CLOSE_GAME", """{"requestId":1}""")
+        }
+        load.load(GameConfig("", "https://cdn.example/two.json", fetchGameData = true))
+        oldEvents()
+        manifests.last()(Result.success(game("two")))
+        oldEvents()
+        downloads.last()(Result.failure(IllegalArgumentException("bad bundle")))
+        assertEquals(listOf("launch", "one", "RESOURCE"), events)
+        oldEvents()
+        assertEquals(listOf("score", "close"), events.takeLast(2))
+    }
+
+    @Test fun switchingBackToAnUpdatedScriptNeedsANewRuntime() {
+        fun scripted(version: String) =
+            Game("one", "One", version, "Start", "https://cdn.example/one", version, emptyList(), true)
+        load.load(scripted("dd"))
+        downloads.single()(installed("one"))
+        load.bridge.receive("READY", "{}")
+        load.bridge.receive("GAME_READY", """{"requestId":1}""")
+        load.load(game("two"))
+        downloads.last()(installed("two"))
+        load.bridge.receive("GAME_READY", """{"requestId":2}""")
+        load.load(scripted("ee"))
+        assertEquals("REOPEN_REQUIRED", events.last())
+        assertEquals(2, downloads.size)
+        assertEquals("two", load.bridge.active?.id)
+        load.load(scripted("dd"))
+        assertEquals(3, downloads.size)
     }
 
     @Test fun muteRequestedBeforeReadyIsReplayedOnEachScene() {

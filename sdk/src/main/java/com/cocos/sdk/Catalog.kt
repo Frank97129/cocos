@@ -13,12 +13,14 @@ class Game internal constructor(
     val scene: String,
     internal val bundleUrl: String,
     internal val md5Version: String,
-    internal val files: List<Resource>
+    internal val files: List<Resource>,
+    internal val hasGameScript: Boolean = false
 ) {
     internal val configName = if (md5Version.isEmpty()) "cc.config.json" else "cc.config.$md5Version.json"
     internal val bytes = files.sumOf { it.size }
     internal val cacheKey = sha256(buildString {
         appendLine(bundleUrl)
+        if (hasGameScript) appendLine("native:$id:$md5Version")
         for (file in files.sortedBy { it.path }) appendLine("${file.path}:${file.size}:${file.sha256}")
     }.toByteArray())
 }
@@ -45,8 +47,33 @@ internal fun validGameId(id: String) = namePattern.matches(id) && id !in builtin
 internal fun validVersion(version: String) = versionPattern.matches(version) && !version.endsWith('.')
 
 internal fun GameConfig.validateReference(options: SdkOptions) {
+    if (fetchGameData) {
+        require(gameId.isEmpty() && version == null && nativeBundle == null && parser == null &&
+            manifestJson == null && !cached)
+        require(options.allowedHosts.isNotEmpty()) { "Configure trusted game hosts before opening a game URL" }
+        require(manifestUrl.length in 1..4096)
+        val uri = URI(manifestUrl)
+        require(uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.rawUserInfo == null &&
+            uri.rawFragment == null && uri.port in -1..65535 && uri.port != 0 && uri.normalize() == uri &&
+            uri.rawPath.endsWith(".json", ignoreCase = true)) { "Expected an HTTPS game JSON URL" }
+        options.checkHost(manifestUrl)
+        return
+    }
     require(validGameId(gameId)) { "Invalid game id" }
     require(version == null || validVersion(version)) { "Invalid game version" }
+    if (nativeBundle != null) {
+        require(manifestUrl.isEmpty() && manifestJson == null && parser == null && !cached)
+        require(version != null && hashPattern.matches(version) && namePattern.matches(nativeBundle.entryScene))
+        require(namePattern.matches(nativeBundle.businessId) && nativeBundle.orientation in setOf("portrait", "landscape"))
+        require(nativeBundle.engineVersion in setOf(ENGINE, "3.8.8")) { "Unsupported Creator export" }
+        val uri = URI(nativeBundle.bundleUrl)
+        require(uri.scheme in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+            uri.port in -1..65535 && uri.port != 0 && uri.normalize() == uri &&
+            Regex("(/[A-Za-z0-9_.-]+)*").matches(uri.rawPath)) { "Invalid native bundle URL" }
+        options.checkHost(nativeBundle.bundleUrl)
+        return
+    }
     require(manifestJson == null || !cached) { "Choose either an inline or a cached manifest" }
     baseUrl(manifestUrl, parser != null)
     val singleId = singleGameFile.matchEntire(manifestUrl.substringAfterLast('/'))?.groupValues?.get(1)
@@ -115,38 +142,53 @@ internal fun catalog(catalogUrl: String, data: ByteArray, parser: GameManifestPa
         require(entry.string("engineVersion") == ENGINE && validPath(scene) && scene.isNotBlank())
         val url = entry.string("bundleUrl")
         require(url == "$base/$version/$id") { "Unexpected bundle origin or path" }
-        val inventory = entry.getJSONArray("files")
-        require(inventory.length() in 2..10000)
-        val paths = mutableSetOf<String>()
-        val files = List(inventory.length()) { position ->
-            val item = inventory.getJSONObject(position)
-            val path = item.string("path")
-            val size = item.get("size")
-            val digest = item.string("sha256")
-            require(validPath(path) && paths.add(path) && digestPattern.matches(digest)) { "Invalid resource record" }
-            require(size is Int || size is Long)
-            val bytes = (size as Number).toLong()
-            require(bytes in 1..128L * 1024 * 1024)
-            if ('/' in path) {
-                require((path.startsWith("import/") || path.startsWith("native/")) &&
-                    path.substringAfterLast('.', "").lowercase() in assetExtensions) { "Unsupported resource: $path" }
-            }
-            Resource(path, bytes, digest)
-        }
-        val game = Game(id, entry.string("title"), version, scene, url, hash, files)
-        require(game.bytes <= 512L * 1024 * 1024 && files.any { it.path.startsWith("import/") })
-        require(files.singleOrNull { '/' !in it.path }?.let { it.path == game.configName && it.size <= MAX_JSON } == true) {
-            "Expected one matching Android bundle config"
-        }
-        game
+        verifiedGame(id, entry.string("title"), version, scene, url, hash, entry.getJSONArray("files"))
     }
+}
+
+internal fun verifiedGame(
+    id: String, title: String, version: String, scene: String, url: String, hash: String,
+    inventory: JSONArray, hasGameScript: Boolean = false
+): Game {
+    require(inventory.length() in 2..10000)
+    val paths = mutableSetOf<String>()
+    val files = List(inventory.length()) { position ->
+        val item = inventory.getJSONObject(position)
+        val path = item.string("path")
+        val size = item.get("size")
+        val digest = item.string("sha256")
+        require(validPath(path) && paths.add(path) && digestPattern.matches(digest)) { "Invalid resource record" }
+        require(size is Int || size is Long)
+        val bytes = (size as Number).toLong()
+        require(bytes in 1..128L * 1024 * 1024)
+        if ('/' in path) {
+            require((path.startsWith("import/") || path.startsWith("native/")) &&
+                path.substringAfterLast('.', "").lowercase() in assetExtensions) { "Unsupported resource: $path" }
+        }
+        Resource(path, bytes, digest)
+    }
+    val game = Game(id, title, version, scene, url, hash, files, hasGameScript)
+    require(game.bytes <= 512L * 1024 * 1024 && files.any { it.path.startsWith("import/") })
+    val roots = files.filter { '/' !in it.path }.associateBy { it.path }
+    require(roots[game.configName]?.let { it.size <= MAX_JSON } == true) { "Missing or oversized Android config" }
+    if (hasGameScript) {
+        require(hash.isNotEmpty() && roots.size == 2 &&
+            roots["index.$hash.js"]?.let { it.size <= 32L * 1024 * 1024 } == true) {
+            "Expected only the versioned bundle script and Android config"
+        }
+    } else {
+        require(roots.size == 1) { "Unexpected root file in resource bundle" }
+    }
+    return game
 }
 
 internal fun validateConfig(game: Game, contents: String) {
     val config = JSONObject(contents.removePrefix("\uFEFF"))
+    val preload = if (config.has("hasPreloadScript")) config.get("hasPreloadScript") else false
     require(config.string("name") == game.id && config.string("importBase") == "import" &&
-        config.string("nativeBase") == "native" && (!config.has("hasPreloadScript") || config.get("hasPreloadScript") == false)) {
-        "Expected script-free Android resources for ${game.id}"
+        config.string("nativeBase") == "native" && preload == game.hasGameScript &&
+        (!config.has("encrypted") || config.get("encrypted") == false)) {
+        "Unexpected Android bundle configuration for ${game.id}"
     }
     val deps = if (config.has("deps")) config.getJSONArray("deps") else JSONArray()
     require((0 until deps.length()).all { deps.get(it) in builtins }) { "Unsupported bundle dependency" }

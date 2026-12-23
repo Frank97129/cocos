@@ -8,8 +8,13 @@ private fun JSONObject.field(vararg keys: String): String? {
     return string(key).also { require(it.length <= 4096) { "Oversized game field: $key" } }
 }
 
+private val nativeFields = listOf("gameId", "engineVersion", "bundleName", "bundleUrl", "version", "entryScene", "orientation")
+
 internal fun parseGameData(input: JSONObject): GameConfig {
     val item = if (input.has("game")) input.getJSONObject("game") else input
+    if (nativeFields.all(item::has)) {
+        return nativeBundleConfig(item)
+    }
     val bundle = item.optJSONObject("game_conf")?.optJSONObject("bundle") ?: item
     // A business game_id can be numeric. The Creator bundle name takes precedence.
     val id = requireNotNull(item.field("game_key", "gameId", "id", "game_id")) { "Missing game id" }
@@ -45,4 +50,14 @@ internal fun parseGameData(input: JSONObject): GameConfig {
         .put("md5Version", requireNotNull(bundle.field("md5Version", "md5_version")))
         .put("bundleUrl", url).put("files", records)
     return GameConfig(id, location, version = version, manifestJson = record.toString())
+}
+
+internal fun nativeBundleConfig(item: JSONObject): GameConfig {
+    fun required(key: String) = requireNotNull(item.field(key)) { "Missing $key" }
+    val native = GameConfig.NativeBundle(
+        required("gameId"), required("engineVersion"), required("bundleUrl").removeSuffix("/"),
+        required("entryScene"), required("orientation")
+    )
+    return GameConfig(required("bundleName"), "", version = required("version"), nativeBundle = native)
+        .also { it.validateReference(SdkOptions()) }
 }

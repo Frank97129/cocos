@@ -76,6 +76,17 @@ class GameSessionTest {
         flush()
     }
 
+    @Test fun engineCanReadSplashChoiceBeforeTheFirstScene() {
+        val getter = Class.forName("com.cocos.lib.EngineOptions").getMethod("showSplashScreen")
+        assertEquals(Boolean::class.javaPrimitiveType, getter.returnType)
+        CocosSdk.init(host.application)
+        assertEquals(true, getter.invoke(null))
+        CocosSdk.init(host.application, SdkOptions(showSplashScreen = false))
+        assertEquals(false, getter.invoke(null))
+        CocosSdk.init(host.application, SdkOptions(showSplashScreen = true))
+        assertEquals(true, getter.invoke(null))
+    }
+
     @After fun destroy() {
         session.release()
         if (!host.isDestroyed) controller.pause().stop().destroy()
@@ -120,6 +131,29 @@ class GameSessionTest {
         session.release()
         assertFalse(session.open(raw))
         assertEquals("two", received.last())
+    }
+
+    @Test fun descriptorUrlHonorsHostChecksDeduplicationEventsAndClose() {
+        CocosSdk.init(host.application, SdkOptions(allowedHosts = setOf("rooms.example")))
+        val view = FrameLayout(host)
+        session.bind(view)
+        val url = "https://rooms.example/2048.json"
+        assertFalse(session.openUrl("http://rooms.example/2048.json"))
+        assertFalse(session.openUrl("https://untrusted.example/2048.json"))
+        assertFalse(session.openUrl("https://rooms.example/index.js"))
+        assertTrue(session.openUrl(url))
+        attach(view)
+        assertTrue(session.openUrl(url))
+        assertEquals(1, actions.size)
+        val selected = game("game_2048")
+        callbacks.onReady(selected)
+        callbacks.onEvent(selected, "score", null)
+        session.close()
+        callbacks.onEvent(selected, "stale", null)
+        flush()
+        assertEquals(listOf("invalid", "invalid", "invalid", "game_2048", "score", "closed"), received)
+        session.release()
+        assertFalse(session.openUrl(url))
     }
 
     @Test fun customGameDataParserCanAdaptTheBusinessEnvelope() {

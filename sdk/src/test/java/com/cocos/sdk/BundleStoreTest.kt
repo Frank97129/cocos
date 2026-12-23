@@ -46,9 +46,138 @@ class BundleStoreTest {
         bytes.inputStream().use(consume)
     }
 
+    private val descriptorUrl = "https://rooms.example.org/config/one.json?version=dd"
+    private val fromUrl = GameConfig("", descriptorUrl, fetchGameData = true)
+    private val hosts = SdkOptions(allowedHosts = setOf("rooms.example.org", "cdn.example.org"))
+    private fun nativeData(origin: String = "$base/1.0/unit"): JSONObject {
+        files["cc.config.dd.json"] = config.put("hasPreloadScript", true).toString().toByteArray()
+        files["index.dd.js"] = "game code".toByteArray()
+        return JSONObject("""{"gameId":"17","engineVersion":"3.8.8","bundleName":"unit",
+            "bundleUrl":"$origin","version":"dd","entryScene":"Start","orientation":"portrait"}""")
+    }
+
+    @Test fun localTestUsesPackagedInventoryAndDownloadsTheScript() {
+        val origin = "http://192.0.2.1:20001"
+        val request = nativeData(origin)
+        val inventory = JSONObject(request.toString()).put("files", entry.getJSONArray("files"))
+        val cache = BundleStore(root, Source { address, _, consume ->
+            hits++
+            assertTrue(address.startsWith("$origin/"))
+            files.getValue(java.net.URI(address).path.drop(1)).inputStream().use(consume)
+        }, openAsset = { path ->
+            assertEquals("unit.dd.files.json", path)
+            inventory.toString().byteInputStream()
+        })
+        for ((field, value) in mapOf("bundleUrl" to "http://example.com", "entryScene" to "Next",
+            "gameId" to "other", "engineVersion" to "3.8.7", "orientation" to "landscape",
+            "bundleName" to "../unit", "version" to "../x")) {
+            val bad = JSONObject(request.toString()).put(field, value)
+            assertThrows(IllegalArgumentException::class.java) { cache.resolve(GameConfig.fromJson(bad), GameTask()) }
+        }
+        // Even a room response with a forged file list cannot override the local test inventory.
+        val selection = GameConfig.fromJson(request.put("files", JSONArray()))
+        val selected = cache.resolve(selection, GameTask())
+        assertTrue(selected.hasGameScript)
+        assertEquals(0, hits)
+        val directory = cache.prepare(selected, GameTask()) {}
+        assertEquals("game code", File(directory, "index.dd.js").readText())
+        assertEquals(directory, cache.prepare(selected, GameTask()) {})
+        assertEquals(files.size, hits)
+    }
+
+    @Test fun sevenFieldsAndFullHttpsDescriptorShareVerifiedScriptCacheWithoutApkAssets() {
+        val request = nativeData()
+        val inventory = JSONObject(request.toString()).put("files", entry.getJSONArray("files"))
+        var descriptor = request
+        val urls = mutableListOf<String>()
+        val cache = BundleStore(root, Source { address, task, consume ->
+            urls.add(address)
+            when (address) {
+                descriptorUrl -> descriptor.toString().byteInputStream().use(consume)
+                "https://rooms.example.org/config/unit.dd.files.json" ->
+                    inventory.toString().byteInputStream().use(consume)
+                else -> source.read(address, task, consume)
+            }
+        }, hosts)
+        val selected = cache.resolve(fromUrl, GameTask())
+        assertEquals(listOf(descriptorUrl, "https://rooms.example.org/config/unit.dd.files.json"), urls)
+        val directory = cache.prepare(selected, GameTask()) {}
+        assertEquals("game code", File(directory, "index.dd.js").readText())
+        assertEquals(1, urls.count { it.endsWith("/index.dd.js") })
+        descriptor = JSONObject().put("game", inventory)
+        val next = cache.resolve(fromUrl, GameTask())
+        assertEquals(selected.cacheKey, next.cacheKey)
+        assertEquals(directory, cache.prepare(next, GameTask()) {})
+        assertEquals(files.size + 3, urls.size)
+        File(directory, "index.dd.js").writeText("evil code")
+        assertEquals(directory, cache.prepare(next, GameTask()) {})
+        assertEquals("game code", File(directory, "index.dd.js").readText())
+        assertEquals(2, urls.count { it.endsWith("/index.dd.js") })
+    }
+
+    @Test fun rejectsUntrustedHostMismatchedCompanionAndUnsafeScriptsBeforeDownload() {
+        val request = nativeData()
+        var descriptor = request
+        val inventory = JSONObject(request.toString()).put("files", entry.getJSONArray("files"))
+        val remote = Source { address, _, consume ->
+            hits++
+            when (address) {
+                descriptorUrl -> descriptor
+                "https://rooms.example.org/config/unit.dd.files.json" -> inventory
+                else -> error("Unexpected URL: $address")
+            }.toString().byteInputStream().use(consume)
+        }
+        val cache = BundleStore(root, remote, hosts)
+        assertThrows(IllegalArgumentException::class.java) { BundleStore(root, remote).resolve(fromUrl, GameTask()) }
+        assertEquals(0, hits)
+        fun rejected() {
+            assertThrows(IllegalArgumentException::class.java) { cache.resolve(fromUrl, GameTask()) }
+        }
+        descriptor = JSONObject(request.toString()).put("bundleUrl", "https://untrusted.example")
+        rejected()
+        assertEquals(1, hits)
+        descriptor = JSONObject(request.toString()).put("entryScene", "Another")
+        rejected()
+        assertEquals(3, hits)
+        descriptor = inventory
+        for (bad in listOf("index.ee.js", "import/index.dd.js", "../index.dd.js", "index.dd.jsc", "extra.js")) {
+            val records = entry.getJSONArray("files")
+            records.getJSONObject(records.length() - 1).put("path", bad)
+            descriptor.put("files", records)
+            rejected()
+        }
+        val entries = entry.getJSONArray("files")
+        descriptor.put("files", entries.put(entries.getJSONObject(entries.length() - 1)))
+        rejected()
+        files["more.js"] = byteArrayOf(1)
+        descriptor.put("files", entry.getJSONArray("files"))
+        rejected()
+        files.remove("more.js")
+        files.remove("index.dd.js")
+        descriptor.put("files", entry.getJSONArray("files"))
+        rejected()
+        assertFalse(root.exists())
+    }
+
+    @Test fun corruptDownloadedScriptNeverActivatesOrLeavesStagingFiles() {
+        val descriptor = nativeData().put("files", entry.getJSONArray("files"))
+        val cache = BundleStore(root, Source { address, task, consume ->
+            if (address == descriptorUrl) descriptor.toString().byteInputStream().use(consume)
+            else source.read(address, task, consume)
+        }, hosts)
+        val selected = cache.resolve(fromUrl, GameTask())
+        files["index.dd.js"] = "evil code".toByteArray()
+        val error = assertThrows(IllegalArgumentException::class.java) { cache.prepare(selected, GameTask()) {} }
+        assertTrue(error.message!!.contains("SHA-256"))
+        assertFalse(File(root, selected.cacheKey).exists())
+        assertFalse(File(root, "staging").exists())
+    }
+
     @Test fun roomReferencesAndCreatorBundleNames() {
         val expected = GameConfig("unit", "$base/game-unit.json")
         val short = JSONObject().put("game", JSONObject().put("id", "unit").put("url", expected.manifestUrl))
+        assertEquals(expected, GameConfig.fromJson(short))
+        short.getJSONObject("game").put("bundleName", "unit").put("entryScene", "Start")
         assertEquals(expected, GameConfig.fromJson(short))
         val bundle = JSONObject().put("manifest_url", url).put("game_version", "1.0")
             .put("cocos_engine_version", ENGINE)

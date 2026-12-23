@@ -3,6 +3,7 @@ package com.cocos.sdk
 import org.cocos2dx.okhttp3.Call
 import org.cocos2dx.okhttp3.OkHttpClient
 import org.cocos2dx.okhttp3.Request
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -75,7 +76,8 @@ internal class BundleStore(
     private val root: File,
     private val source: Source = HttpsSource,
     private val options: SdkOptions = SdkOptions(),
-    private val usage: CacheUsage = CacheUsage()
+    private val usage: CacheUsage = CacheUsage(),
+    private val openAsset: (String) -> InputStream = { error("APK assets unavailable") }
 ) {
     private val buffer = ByteArray(64 * 1024)
     private val policy = CachePolicy(root, options, usage)
@@ -167,9 +169,48 @@ internal class BundleStore(
         return result
     }
 
+    private fun descriptor(url: String?, asset: String?, task: GameTask): JSONObject {
+        val bytes = ByteArrayOutputStream()
+        val read: (InputStream) -> Unit = { input ->
+            bytes.reset()
+            copy(input, MAX_JSON.toLong(), task) { bytes.write(buffer, 0, it) }
+        }
+        if (url != null) {
+            options.checkHost(url)
+            fetch(url, task, read)
+        } else {
+            openAsset(requireNotNull(asset)).use(read)
+        }
+        task.checkActive()
+        val data = JSONObject(bytes.toString("UTF-8").removePrefix("\uFEFF"))
+        return if (data.has("game")) data.getJSONObject("game") else data
+    }
+
+    // File hashes for executable content must come from a trusted HTTPS descriptor
+    // or a packaged test inventory. Never trust a file list supplied by a room payload.
+    private fun resolveNative(input: GameConfig, task: GameTask): Game {
+        val url = input.manifestUrl.takeIf { input.fetchGameData }
+        val data = url?.let { descriptor(it, null, task) }
+        val config = data?.let(::nativeBundleConfig) ?: input
+        config.validateReference(options)
+        val native = requireNotNull(config.nativeBundle)
+        val name = config.gameId
+        val version = requireNotNull(config.version)
+        val companion = "$name.$version.files.json"
+        val inventory = when {
+            data == null -> descriptor(null, companion, task)
+            data.has("files") -> data
+            else -> descriptor(URI(requireNotNull(url)).resolve(companion).toASCIIString(), null, task)
+        }
+        require(nativeBundleConfig(inventory) == config) { "Mismatched game inventory" }
+        return verifiedGame(name, native.businessId, version, native.entryScene, native.bundleUrl,
+            version, inventory.getJSONArray("files"), hasGameScript = true)
+    }
+
     fun resolve(config: GameConfig, task: GameTask): Game {
         task.checkActive()
         config.validateReference(options)
+        if (config.fetchGameData || config.nativeBundle != null) return resolveNative(config, task)
         fun select(games: List<Game>): Game {
             task.checkActive()
             val game = games.firstOrNull { it.id == config.gameId }

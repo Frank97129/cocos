@@ -1,17 +1,83 @@
 # Cocos Android 游戏加载 SDK
 
-`io.github.frank97129:cocos-sdk:1.4.0` · Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
+Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-有游戏的房间才创建会话。将接口返回的 `game` 对象直接交给 SDK，游戏显示在直播间指定的 FrameLayout 里。宿主决定位置、宽高和覆盖层。SDK 内置原生引擎、Java 桥和 Bootstrap，无需 Flutter。
+**1.5.0** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
+
+## 用一个 JSON 地址打开游戏
+
+在 `Application.onCreate()` 调用一次初始化。将示例域名替换为自己控制的配置和资源域名。初始化只保存选项，打开游戏时才联网并启动引擎。
 
 ```kotlin
-val session = CocosSdk.createSession(this, gameContainer, listener)
-session.open(gameData)             // JSONObject 或短 JSON 字符串
-session.switchGame(nextGameData)   // 同房间换游戏，沿用容器和监听器
-session.release()                  // 离房时调用
+CocosSdk.init(this, SdkOptions(
+    allowedHosts = setOf("rooms.example.com", "cdn.example.com"),
+    showSplashScreen = false
+))
 ```
 
-**接入前确认**　当前 AAR 只内置 Bootstrap 和默认引擎模块。远端仅接收与它匹配的纯资源 Asset Bundle。带自定义脚本的游戏需要先把组件编进启动工程并重建 AAR。独立游戏的完整 `data`、Web 构建、JS/JSB 补丁、APK 或 ZIP 无法直接加载。
+`showSplashScreen` 默认是 `true`。设为 `false` 会跳过新引擎启动时的 Creator 标志。两种启动方式都生效，加载进度、游戏内的过场和 Android 系统启动画面不受影响。已有会话时请勿再次初始化。
+
+```kotlin
+val session = CocosSdk.createSession(activity, gameContainer, listener)
+session.openUrl(gameJsonUrl)       // 房间接口返回的 HTTPS 地址
+session.openUrl(nextGameJsonUrl)   // 换游戏时传入新地址
+session.release()                  // 离开房间
+```
+
+宿主用专用的 `FrameLayout` 决定显示位置和大小。需要铺满房间时设置宽高为 `match_parent`，将游戏容器放在背景之后、座位和聊天之前。打开操作异步完成，通过 `onProgress`、`onReady`、`onGameDataError`、`onManifestError` 和 `onError` 接收结果。活动会话内连续传同一地址会去重，发布新版本时可更换 URL 或加版本查询参数。重新打开时需联网获取配置，校验通过的本地文件会复用。
+
+### 服务端文件
+
+例如 `https://rooms.example.com/games/game-17.json` 只需要以下七个字段。
+
+```json
+{
+  "gameId": "17",
+  "engineVersion": "3.8.8",
+  "bundleName": "game_puzzle",
+  "bundleUrl": "https://cdn.example.com/puzzle/abc12",
+  "version": "abc12",
+  "entryScene": "Start",
+  "orientation": "portrait"
+}
+```
+
+`gameId` 是业务标识，回调的 `Game.id` 对应 Creator 的 `bundleName`。`version` 是导出文件名中的版本标记。方向字段可填 `portrait` 或 `landscape`，宿主控制页面方向。引擎固定为 3.8.7，接受 3.8.7 和 3.8.8 的 Android 导出配置，跨版本兼容性需要逐包验证。
+
+用 Node.js 20+ 从可信的 Creator Android Asset Bundle 目录发布。目录名与 `bundleName` 相同，包含未加密的 `index.<version>.js`、`cc.config.<version>.json`、`import/` 和用到的 `native/`。场景依赖的脚本须随该 Bundle 导出。游戏之间使用唯一的包名、模块名、组件和资源 UUID。只支持运行时已包含的引擎模块和内置依赖。
+
+```powershell
+node tools/publish-native.mjs game-17.json export/game_puzzle dist/puzzle-abc12
+```
+
+| 输出 | 上传位置 |
+| --- | --- |
+| `bundle/` 的内容 | `bundleUrl` 指向的目录，保持原路径，不额外套一层目录 |
+| `game_puzzle.abc12.files.json` | 主 JSON 同一 HTTPS 目录，包含配置、全部文件及其大小和摘要 |
+| `game-17.json` | 最后上传，接口只需返回这个文件的完整 HTTPS 地址 |
+
+SDK 从主 JSON 所在的目录按 `<bundleName>.<version>.files.json` 查找清单，不转发主 URL 的查询参数。也可让接口直接返回完整清单的 HTTPS 地址，节省一次请求。包含脚本的清单最多 8 MiB，最多 10,000 个文件，单个入口脚本最多 32 MiB，整包最多 512 MiB。换版本或地址时重新生成清单。游戏可通过 `game.emit('<bundleName>:exit')` 通知宿主退出。
+
+`openUrl` 要求显式配置 `allowedHosts`，配置和资源域名都需列入。使用自有 HTTPS 服务，禁止重定向。HTTP 资源目录仅建议用于允许明文流量的测试环境，摘要必须来自可信 HTTPS 配置或本地测试清单。校验可以发现内容不匹配，不能防止可信发布端被替换。脚本具有原生 JSB 访问能力，请限定发布权限，勿使用用户上传的脚本。上线前核对目标渠道的[动态代码加载要求](https://developer.android.com/privacy-and-security/risks/dynamic-code-loading)。
+
+### 缓存与校验
+
+1. `openUrl` 在 SDK 工作线程读取配置和文件清单，检查来源、包名、版本、入口、文件路径及大小上限。清单中的脚本必须是唯一且与版本匹配的 `index.<version>.js`。
+2. SDK 用资源地址、包名、版本和按路径排序的文件记录计算缓存键。实际目录为 `filesDir/cocos-sdk/v1/<缓存键>/<bundleName>/`，配置 URL 的查询参数不参与计算。
+3. 命中时复核目录内的文件集合、大小、SHA-256 和场景配置，全部通过就从本地启动。文件缺失、被改动或多出未知文件时，重新下载整包。正在挂载的包受保护。
+4. 首次下载或换版本时先写入 `staging/`。先检查 Creator 配置，再逐个下载文件，边写边计算 SHA-256。全部通过后才原子移动目录并把本地路径交给引擎。校验错误或取消会清理临时文件，下载失败不会用半包启动。
+5. 默认缓存预算为 512 MiB。优先淘汰同一包名的旧版本，再根据最近使用时间回收其他缓存。当前使用、待加载和刚安装的包可能使缓存暂时超过预算。
+
+### 本地调试
+
+将发布工具生成的两份 JSON 放在 `app/src/debug/assets/`，保留远端 `bundleUrl`。宿主只读七字段文件，SDK 从 APK 取得匹配的校验清单。脚本和资源仍从服务器下载。接口上线后改用 `openUrl`，APK 无需保留这两份 JSON。
+
+```kotlin
+val data = withContext(Dispatchers.IO) {
+    activity.assets.open("game-17.json").bufferedReader().use { JSONObject(it.readText()) }
+}
+session.open(data)
+```
 
 ## Android 接入
 
@@ -33,7 +99,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.4.0")
+    implementation("io.github.frank97129:cocos-sdk:1.5.0")
 }
 ```
 
@@ -41,7 +107,9 @@ Gradle 会下载 SDK 和 Kotlin 标准库，宿主无需安装 Creator 或 NDK�
 
 工程验证版本为 Kotlin 2.2.10、AGP 8.10.1、JDK 17、compileSdk 36。AAR 已声明 Activity、网络权限和混淆规则，并包含引擎依赖的 4 个 JAR。不要重复引入 Cocos、同名 GameActivity 库、`libcocos.so` 或覆盖 `assets/main.js`、`application.js`、`src/`、`jsb-adapter/`、`assets/{internal,main}/`。宿主若同时支持其他 ABI，请仅在 arm64 进程展示此入口。
 
-## 每个房间只显示一个游戏
+## 纯资源包接入
+
+下文使用 `tools/publish.mjs` 与预置组件，适用于只下载资源的游戏。需要下载每款游戏自己的脚本时，使用上面的 `openUrl` 和 `tools/publish-native.mjs`。
 
 宿主决定当前房间是否有游戏、何时换游戏和容器大小。SDK 进程内只允许一个活动会话。游戏选择列表由业务管理，SDK 只接收当前选中的游戏。推荐房间接口返回如下结构。
 
@@ -232,7 +300,7 @@ val config = GameConfig("slot", "https://cdn.example.com/games/slot-v2.json", pa
 - 清单加载失败时回调 `onManifestError`，已定位游戏后失败回调 `onError`。GameException 的 code 区分 MANIFEST、GAME_NOT_FOUND、NETWORK、STORAGE、RESOURCE、ENGINE、TIMEOUT、REOPEN_REQUIRED。进度通过 DOWNLOAD 和 LOAD 分别报告，回调在主线程执行。
 - 保留 `listGames(context, catalogUrl)`、`prepare(context, game)`、`openIn(host, container, game, listener)` 和全屏 `open`。旧版传入 Game 的打开方式在已有会话时仍返回 false。
 
-## 导出和发布资源
+## 导出和发布纯资源包
 
 1. 用 Creator 3.8.7 打开 `creator/`。将游戏组件放在远端包目录之外，保留脚本和资源的 `.meta`、UUID、类名及依赖。组件须随主包编译。让游戏场景和资源位于独立 Asset Bundle 中，名称以字母或数字开头，后续仅用字母、数字、下划线或连字符，最长 64 位。各游戏避免 UUID 冲突。共享依赖必须已随启动工程加载，当前默认有 `internal` 和 `main`。
 2. 设置该 Bundle 为远程包，在 Android 构建中包含需要的游戏场景，保持 Bootstrap 为启动场景。确认生成 `build/android/remote/<包名>/cc.config[.hash].json` 及其完整 `import/`、`native/` 资源。不要删除脚本来伪造纯资源包。若生成脚本，请调整组件归属后重建。
@@ -257,7 +325,7 @@ $editor = 'D:\CocosEditor\Creator\3.8.7'
 $proc = Start-Process -WindowStyle Hidden -FilePath "$editor\CocosCreator.exe" -ArgumentList @('--project', "`"$pwd\creator`"", '--build', "`"configPath=$pwd\creator\android.json`"") -Wait -PassThru
 if ($proc.ExitCode -ne 36) { throw "Creator export failed: $($proc.ExitCode)" }
 node "$editor\resources\resources\3d\engine\node_modules\typescript\bin\tsc" -p creator --noEmit
-node --test tools/publish.test.mjs tools/bootstrap.test.mjs
+node --test tools/publish.test.mjs tools/bootstrap.test.mjs tools/publish-native.test.mjs
 .\tools\build-native.ps1
 .\gradlew.bat :sdk:publish
 ```

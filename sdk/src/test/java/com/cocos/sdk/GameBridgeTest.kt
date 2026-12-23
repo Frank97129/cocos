@@ -85,6 +85,23 @@ class GameBridgeTest {
         assertEquals(listOf("first", "GET_ROOM_INFO=null", "second"), received)
     }
 
+    @Test fun scriptedBundleRequiresReadyAndNeverSendsTheServerUrlToJs() {
+        val bridge = bridge()
+        val game = Game("game_2048", "2048", "7518e", "Game2048", "http://example.org", "7518e",
+            emptyList(), hasGameScript = true)
+        bridge.begin(game)
+        assertThrows(IllegalArgumentException::class.java) { bridge.installed(File("assets/game_2048")) }
+        val folder = File("cache/game_2048").absoluteFile
+        bridge.installed(folder)
+        assertTrue(sent.isEmpty())
+        bridge.receive("READY", null)
+        val payload = sent.single().second
+        assertEquals("game_2048", payload.getString("scriptBundle"))
+        assertEquals(folder.absolutePath, payload.getString("bundleUrl"))
+        assertEquals("Game2048", payload.getString("scene"))
+        assertEquals("7518e", payload.getString("md5Version"))
+    }
+
     @Test fun independentSessionsDropLateMessages() {
         repeat(100) {
             val bridge = bridge()

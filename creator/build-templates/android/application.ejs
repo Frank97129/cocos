@@ -1,0 +1,24 @@
+<%- include(versionCheckTemplate, { version: '1.0.0'}) %>
+export class Application {
+    init(engine) {
+        this.engine = engine;
+    }
+
+    start() {
+        const cc = this.engine;
+        const overrideSettings = { profiling: { showFPS: <%= showFPS %> } };
+        // The splash runs before the first scene, so Bootstrap.onLoad is too late.
+        try {
+            const enabled = cc.native.reflection.callStaticMethod(
+                'com/cocos/lib/EngineOptions', 'showSplashScreen', '()Z');
+            if (enabled === false) overrideSettings.splashScreen = { totalTime: 0 };
+        } catch (error) {
+            console.warn('Using default Creator splash screen', error);
+        }
+        return cc.game.init({
+            debugMode: <%= debugMode %> ? cc.DebugMode.INFO : cc.DebugMode.ERROR,
+            settingsPath: '<%= settingsJsonPath %>',
+            overrideSettings,
+        }).then(() => cc.game.run());
+    }
+}

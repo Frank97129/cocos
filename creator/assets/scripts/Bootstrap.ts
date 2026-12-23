@@ -1,10 +1,12 @@
-import { _decorator, AssetManager, assetManager, Component, director, EventTarget, native, SceneAsset } from 'cc';
+import { _decorator, AssetManager, assetManager, Canvas, Component, director, EventTarget, game, native,
+    ResolutionPolicy, SceneAsset, UITransform, view } from 'cc';
 import { NATIVE } from 'cc/env';
 
 interface GameRequest {
     requestId: number;
     engineVersion: string;
     bundleUrl: string;
+    scriptBundle?: string;
     md5Version?: string;
     scene: string;
 }
@@ -13,7 +15,7 @@ function send(event: string, data: object): void {
     if (NATIVE) native.bridge.sendToNative(event, JSON.stringify(data));
 }
 
-/** Shipped game components can subscribe here without replacing the single JSB callback. */
+/** Game components can subscribe here without replacing the single JSB callback. */
 export const hostEvents = new EventTarget();
 let currentRequestId = 0;
 export function sendGameEvent(name: string, data: unknown): void {
@@ -23,26 +25,34 @@ export function closeGame(): void {
     send('CLOSE_GAME', { requestId: currentRequestId });
 }
 
-/** Android verifies and installs the whole resource bundle before sending its absolute directory. */
+/** Android verifies and installs the entire bundle before sending its absolute directory. */
 function mount(request: GameRequest): AssetManager.Bundle {
     if (request.engineVersion !== '3.8.7') throw new Error('Expected a Creator 3.8.7 bundle');
+    if (typeof request.bundleUrl !== 'string') throw new Error('Missing local bundle directory');
     const directory = request.bundleUrl.replace(/\/+$/, '');
-    const files = native.fileUtils.getWritablePath().replace(/\/+$/, '') + '/cocos-sdk/v1/';
+    const writable = native.fileUtils.getWritablePath().replace(/\/+$/, '');
+    const files = writable + '/cocos-sdk/v1/';
     const name = directory.slice(directory.lastIndexOf('/') + 1);
-    const hash = request.md5Version || '';
-    if (!directory.startsWith(files) || !/^[a-f0-9]{64}\/[A-Za-z0-9][\w-]{0,63}$/.test(directory.slice(files.length)) ||
-        ['internal', 'main', 'resources', 'start-scene'].indexOf(name) !== -1 || !/^[\w-]{0,64}$/.test(hash)) {
+    const { md5Version: hash = '', scriptBundle } = request;
+    const scripted = scriptBundle !== undefined;
+    if (!writable.startsWith('/') || !directory.startsWith(files) ||
+        !/^[a-f0-9]{64}\/[A-Za-z0-9][\w-]{0,63}$/.test(directory.slice(files.length)) ||
+        ['internal', 'main', 'resources', 'start-scene'].indexOf(name) !== -1 ||
+        typeof hash !== 'string' || !/^[\w-]{0,64}$/.test(hash) ||
+        (scripted && (scriptBundle !== name || !hash))) {
         throw new Error('Invalid local bundle directory or version');
     }
     const base = directory + '/';
     const path = base + 'cc.config.' + (hash ? hash + '.' : '') + 'json';
     if (!native.fileUtils.isFileExist(path)) throw new Error('Bundle configuration missing');
     const config = JSON.parse(native.fileUtils.getStringFromFile(path).replace(/^\uFEFF/, ''));
-    if (config.name !== name || (config.hasPreloadScript !== undefined && config.hasPreloadScript !== false) ||
-        !Array.isArray(config.uuids) || !config.extensionMap || Array.isArray(config.extensionMap) ||
+    if (config.name !== name || (config.hasPreloadScript === undefined ? false : config.hasPreloadScript) !== scripted ||
+        (config.encrypted !== undefined && config.encrypted !== false) ||
+        !Array.isArray(config.uuids) || !config.extensionMap || typeof config.extensionMap !== 'object' ||
+        Array.isArray(config.extensionMap) || !config.scenes || typeof config.scenes !== 'object' || Array.isArray(config.scenes) ||
         (config.deps !== undefined && !Array.isArray(config.deps)) ||
-        !config.scenes || config.importBase !== 'import' || config.nativeBase !== 'native') {
-        throw new Error('Expected a script-free Android resource bundle');
+        config.importBase !== 'import' || config.nativeBase !== 'native') {
+        throw new Error('Invalid Android bundle configuration');
     }
     for (const dependency of config.deps || []) {
         if (['internal', 'main', 'resources'].indexOf(dependency) < 0 || !assetManager.getBundle(dependency)) {
@@ -56,8 +66,29 @@ function mount(request: GameRequest): AssetManager.Bundle {
     }
     // Bypass the native bundle downloader and its index.js / index.jsc preload path.
     const bundle = new AssetManager.Bundle();
-    bundle.init({ ...config, base });
+    bundle.init({ ...config, base, hasPreloadScript: false });
     return bundle;
+}
+
+// SystemJS registrations outlive bundle.releaseAll(). A new version needs a fresh runtime.
+const loadedScripts = new Map<string, { path: string; ready: Promise<unknown> }>();
+function loadBundleScript(bundle: AssetManager.Bundle, hash: string): Promise<unknown> {
+    const { name, base } = bundle;
+    const path = base + 'index.' + hash + '.js';
+    const loaded = loadedScripts.get(name);
+    if (loaded) {
+        if (loaded.path !== path) throw new Error('Bundle script version changed; restart the runtime');
+        return loaded.ready;
+    }
+    if (!native.fileUtils.isFileExist(path)) throw new Error('Missing local bundle script: ' + name);
+    const runtime = globalThis as unknown as {
+        require(path: string): void;
+        System: { import(id: string): Promise<unknown> };
+    };
+    runtime.require(path);
+    const ready = runtime.System.import('virtual:///prerequisite-imports/' + name);
+    loadedScripts.set(name, { path, ready });
+    return ready;
 }
 
 function unmount(bundle: AssetManager.Bundle): void {
@@ -68,6 +99,8 @@ function unmount(bundle: AssetManager.Bundle): void {
 @_decorator.ccclass('Bootstrap')
 export class Bootstrap extends Component {
     private active: AssetManager.Bundle | null = null;
+    private exitEvent = '';
+    private restoreResolution?: () => void;
     private pending: GameRequest | null = null;
     private loading = false;
     private stopped = false;
@@ -85,6 +118,7 @@ export class Bootstrap extends Component {
         currentRequestId = 0;
         this.pending = null;
         if (native.bridge.onNative === this.receive) native.bridge.onNative = () => {};
+        if (this.exitEvent) game.off(this.exitEvent, closeGame);
         director.removePersistRootNode(this.node);
         if (this.active) unmount(this.active);
         this.active = null;
@@ -130,8 +164,9 @@ export class Bootstrap extends Component {
         const { requestId } = request;
         let candidate: AssetManager.Bundle | undefined;
         let last = -1;
+        let finished = false;
         const progress = (percent: number): void => {
-            if (this.stopped || this.pending || percent <= last) return;
+            if (finished || this.stopped || this.pending || percent <= last) return;
             last = percent;
             send('PROGRESS', { requestId, percent });
         };
@@ -139,18 +174,36 @@ export class Bootstrap extends Component {
             progress(0);
             const bundle = candidate = mount(request);
             if (!bundle.getSceneInfo(request.scene)) throw new Error('Scene not in bundle: ' + request.scene);
+            if (request.scriptBundle) await loadBundleScript(bundle, request.md5Version!);
+            if (this.stopped || this.pending) return;
             const scene = await new Promise<SceneAsset>((resolve, reject) => {
                 bundle.loadScene(request.scene, (done, total) => {
                     if (total > 0) progress(Math.min(99, Math.floor(100 * done / total)));
                 }, (error, asset) => error ? reject(error) : resolve(asset));
             });
             if (this.pending || this.stopped) return;
+            const size = request.scriptBundle
+                ? scene.scene?.getComponentInChildren(Canvas)?.node.getComponent(UITransform)?.contentSize.clone()
+                : undefined;
             await new Promise<void>((resolve, reject) => {
-                director.runScene(scene, () => { currentRequestId = requestId; }, error => error ? reject(error) : resolve());
+                director.runScene(scene, () => {
+                    currentRequestId = requestId;
+                    this.restoreResolution?.();
+                    this.restoreResolution = undefined;
+                    if (size && size.width > 0 && size.height > 0) {
+                        const { width, height } = view.getDesignResolutionSize();
+                        const policy = view.getResolutionPolicy();
+                        this.restoreResolution = () => view.setDesignResolutionSize(width, height, policy);
+                        view.setDesignResolutionSize(size.width, size.height, ResolutionPolicy.SHOW_ALL);
+                    }
+                }, error => error ? reject(error) : resolve());
             });
             if (this.stopped) return;
             const previous = this.active;
             this.active = bundle;
+            if (this.exitEvent) game.off(this.exitEvent, closeGame);
+            this.exitEvent = request.scriptBundle ? request.scriptBundle + ':exit' : '';
+            if (this.exitEvent) game.on(this.exitEvent, closeGame);
             if (previous && previous !== bundle) unmount(previous);
             if (!this.pending) {
                 progress(100);
@@ -159,6 +212,7 @@ export class Bootstrap extends Component {
         } catch (error) {
             if (!this.stopped && !this.pending) send('GAME_ERROR', { requestId, message: String(error) });
         } finally {
+            finished = true;
             if (candidate && candidate !== this.active && assetManager.getBundle(candidate.name) === candidate) {
                 unmount(candidate);
             }

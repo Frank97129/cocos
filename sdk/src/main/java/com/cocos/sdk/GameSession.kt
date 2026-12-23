@@ -86,6 +86,19 @@ class GameSession internal constructor(
 
     fun open(gameData: JSONObject): Boolean = openData { gameData }
 
+    /** Fetch a seven-field native export descriptor on the SDK worker. Closing cancels the request. */
+    fun openUrl(url: String): Boolean {
+        if (!usable() || state == GameState.CLOSING) return false
+        val config = GameConfig("", url, fetchGameData = true)
+        try {
+            config.validateReference(CocosSdk.options)
+        } catch (_: Exception) {
+            listener?.onGameDataError(GameException(GameErrorCode.MANIFEST, "Invalid game JSON URL"))
+            return false
+        }
+        return open(config)
+    }
+
     /** Short room payloads only. Decode large publisher manifests on a worker with GameConfig.fromJson. */
     fun open(gameData: String): Boolean = openData {
         require(gameData.length <= 65_536) { "Room payload exceeds 65536 characters" }
@@ -256,7 +269,8 @@ class GameSession internal constructor(
         }
 
         override fun onEvent(game: Game, name: String, data: Any?) {
-            if (events !== this || desired != submitted || game.id != submitted?.gameId) return
+            val target = submitted ?: return
+            if (events !== this || desired != target || (!target.fetchGameData && game.id != target.gameId)) return
             if (name !in HostQuery.names) {
                 listener?.onEvent(game, name, data)
                 return

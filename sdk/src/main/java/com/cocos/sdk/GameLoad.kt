@@ -21,7 +21,9 @@ internal class GameLoad(
         }
     private var task: GameTask? = null
     private var generation = 0L
-    val bridge = GameBridge(listener, dispatch, ::sceneLoading, finish)
+    // SystemJS keeps modules registered even after a switch unmounts their bundle.
+    private val scripts = mutableMapOf<String, String>()
+    val bridge: GameBridge = GameBridge(listener, dispatch, ::sceneLoading, finish) { state == GameState.READY }
 
     private fun sceneLoading(loading: Boolean) {
         if (loading) state = GameState.LOADING
@@ -77,7 +79,9 @@ internal class GameLoad(
 
     private fun startDownload(game: Game, request: Long) {
         val active = bridge.active
-        if (active?.id == game.id && active.cacheKey != game.cacheKey) {
+        val loaded = scripts[game.id]
+        if ((active?.id == game.id && active.cacheKey != game.cacheKey) ||
+            (loaded != null && loaded != game.cacheKey)) {
             state = GameState.READY
             bridge.listener?.onError(game, GameException(GameErrorCode.REOPEN_REQUIRED,
                 "Close and reopen to change a mounted bundle version"))
@@ -95,6 +99,7 @@ internal class GameLoad(
             task = null
             result.fold({ folder ->
                 state = GameState.LOADING
+                if (game.hasGameScript) scripts[game.id] = game.cacheKey
                 bridge.installed(folder)
                 if (active == null) launch()
             }, { bridge.fail(it.asGameError(GameErrorCode.RESOURCE)) })
@@ -110,6 +115,7 @@ internal class GameLoad(
     }
 
     fun released() {
+        scripts.clear()
         usage.active = null
         usage.pending = null
     }

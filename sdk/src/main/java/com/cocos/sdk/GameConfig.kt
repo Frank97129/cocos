@@ -21,10 +21,21 @@ data class GameConfig @JvmOverloads constructor(
     val parser: GameManifestParser? = null,
     val cached: Boolean = false,
     val version: String? = null,
-    val manifestJson: String? = null
+    val manifestJson: String? = null,
+    val nativeBundle: NativeBundle? = null,
+    val fetchGameData: Boolean = false
 ) {
+    /** Metadata for an Android bundle. Executable file records come from a separate trusted source. */
+    data class NativeBundle(
+        val businessId: String,
+        val engineVersion: String,
+        val bundleUrl: String,
+        val entryScene: String,
+        val orientation: String
+    )
+
     companion object {
-        /** Accepts a manifest reference or a complete single-game publisher record. */
+        /** Accepts a manifest reference, a single-game record or an Android bundle descriptor. */
         @JvmStatic fun fromJson(gameData: JSONObject): GameConfig = parseGameData(gameData)
     }
 
@@ -39,10 +50,18 @@ data class SdkOptions(
     val getUserInfo: (() -> JSONObject?)? = null,
     val getEnv: (() -> String?)? = null,
     val getLanguage: (() -> String?)? = null,
+    /** Show Creator's startup logo when initializing a new engine. Game loading progress is independent. */
+    val showSplashScreen: Boolean = true,
     val logger: ((String) -> Unit)? = null
 ) {
     constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, logger: ((String) -> Unit)?) :
         this(maxCacheBytes, maxRetries, allowedHosts, gameDataParser = null, logger = logger)
+
+    // Preserve the previous positional constructor, including Java callers.
+    constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, gameDataParser: GameDataParser?,
+        getUserInfo: (() -> JSONObject?)?, getEnv: (() -> String?)?, getLanguage: (() -> String?)?,
+        logger: ((String) -> Unit)?) :
+        this(maxCacheBytes, maxRetries, allowedHosts, gameDataParser, getUserInfo, getEnv, getLanguage, true, logger)
 
     init {
         require(maxCacheBytes > 0 && maxRetries in 0..3)

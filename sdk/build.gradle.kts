@@ -108,8 +108,20 @@ android {
 
 kotlin { jvmToolchain(17) }
 
+// The native build disables Swappy. Other room game libraries already provide
+// these two helper classes, so keep GameActivity and omit the unused helpers.
+val gameSdk by tasks.registering(Jar::class) {
+    archiveFileName.set("game-sdk.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("engine-dependencies"))
+    from(zipTree(platform.resolve("java/libs/game-sdk.jar"))) {
+        exclude("com/google/androidgamesdk/ChoreographerCallback*.class")
+        exclude("com/google/androidgamesdk/SwappyDisplayManager*.class")
+    }
+}
+
 dependencies {
-    implementation(fileTree(platform.resolve("java/libs")) { include("*.jar") })
+    implementation(fileTree(platform.resolve("java/libs")) { include("*.jar"); exclude("game-sdk.jar") })
+    implementation(files(gameSdk))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.robolectric:robolectric:4.14.1")
@@ -118,7 +130,10 @@ dependencies {
 tasks.withType<com.android.build.gradle.tasks.BundleAar>().configureEach {
     doFirst {
         check(library.isFile && bootstrap.resolve("main.js").isFile &&
-            bootstrap.resolve("assets/main/index.js").readText().contains("OPEN_GAME")) {
+            bootstrap.resolve("application.js").readText().contains("showSplashScreen") &&
+            bootstrap.resolve("assets/main/index.js").readText().let {
+                it.contains("OPEN_GAME") && it.contains("scriptBundle") && it.contains("Missing local bundle script")
+            }) {
             "Export the Creator Bootstrap and run tools/build-native.ps1 before packaging"
         }
     }

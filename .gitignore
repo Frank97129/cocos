@@ -16,3 +16,5 @@ local.properties
 /creator/build-*.log
 /creator/settings/v2/packages/information.json
 /sdk/engine-libs/
+# Keep private test builds out of the SDK release.
+/release/cocos-sdk-*.aar

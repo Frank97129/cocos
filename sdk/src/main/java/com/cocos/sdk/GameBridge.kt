@@ -20,7 +20,8 @@ internal class GameBridge(
     listener: GameListener,
     private val dispatch: (String, String) -> Unit,
     private val loading: (Boolean) -> Unit,
-    private val finish: () -> Unit
+    private val finish: () -> Unit,
+    private val canReceiveActive: () -> Boolean = { true }
 ) {
     var listener: GameListener? = listener
         private set
@@ -65,8 +66,9 @@ internal class GameBridge(
     }
 
     fun installed(path: File) {
-        if (stopped || pending == null) return
-        require(path.isAbsolute && path.name == pending?.id)
+        val game = pending ?: return
+        if (stopped) return
+        require(path.isAbsolute && path.name == game.id)
         directory = path
         issueCommand()
     }
@@ -81,6 +83,7 @@ internal class GameBridge(
             .put("bundleUrl", folder.absolutePath)
             .put("md5Version", game.md5Version)
             .put("scene", game.scene)
+        if (game.hasGameScript) payload.put("scriptBundle", game.id)
         sent = true
         loading(true)
         dispatch(if (active == null) "OPEN_GAME" else "SWITCH_GAME", payload.toString())
@@ -107,7 +110,7 @@ internal class GameBridge(
             "CLOSE_GAME", "GAME_EVENT" -> {
                 val game = when {
                     sent && origin == requestId -> pending
-                    !sent && origin == activeId -> active
+                    pending == null && origin == activeId && canReceiveActive() -> active
                     else -> null
                 } ?: return
                 if (event == "CLOSE_GAME") return finish()

@@ -37,7 +37,8 @@ object CocosSdk {
     private fun app() = checkNotNull(application) { "Call CocosSdk.init or use the Context overload" }
 
     private fun store(context: Context) = BundleStore(
-        File(context.applicationContext.filesDir, "cocos-sdk/v1"), options = options, usage = usage
+        File(context.applicationContext.filesDir, "cocos-sdk/v1"), options = options, usage = usage,
+        openAsset = context.applicationContext.assets::open
     )
 
     fun listGames(

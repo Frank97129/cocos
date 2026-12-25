@@ -69,6 +69,31 @@ class GameBridgeTest {
         assertTrue(sent.all { it.second.getBoolean("roomSafeArea") })
     }
 
+    @Test fun onlyPublicLaunchFieldsCrossTheBridgeBeforeSceneActivation() {
+        val owner = object : SessionEvents, GameListener by listener {
+            override var loadParams: GameLoadParams? = GameLoadParams(
+                "https://rooms.example/g.json?token=private", "room-7", "9007199254740993", language = "zh-TW"
+            )
+        }
+        val bridge = GameBridge(owner, { event, json -> sent.add(event to JSONObject(json)) }, {}, {})
+        bridge.receive("READY", null)
+        bridge.begin(first)
+        bridge.installed(File("first").absoluteFile)
+        val fields = sent.single().second.getJSONObject("loadParams")
+        assertEquals(7, fields.length())
+        assertEquals("9007199254740993", fields.getJSONObject("user").getString("userId"))
+        assertEquals(0, fields.getJSONObject("extras").length())
+        assertEquals("9007199254740993", fields.getString("userId"))
+        assertEquals("room-7", fields.getString("roomId"))
+        assertEquals("zh-TW", fields.getString("language"))
+        assertFalse(sent.toString().contains("private"))
+        bridge.receive("GAME_READY", """{"requestId":1}""")
+        owner.loadParams = null
+        bridge.begin(second)
+        bridge.installed(File("second").absoluteFile)
+        assertFalse(sent.last().second.has("loadParams"))
+    }
+
     @Test fun failedSwitchKeepsPreviousSceneAndAllowsRetry() {
         val bridge = bridge()
         bridge.receive("READY", null)

@@ -250,6 +250,264 @@ class GameSessionTest {
         assertEquals("two", received.last())
     }
 
+    private val launch = GameLoadParams(
+        "https://rooms.example/start.json?token=secret", "room-a", 42, "Player", "avatar.png", "zh-CN"
+    )
+
+    private fun startWithParams(params: GameLoadParams = launch) {
+        CocosSdk.init(host.application, SdkOptions(
+            allowedHosts = setOf("rooms.example"),
+            getLanguage = { "en-US" }, getUserInfo = { JSONObject().put("userId", "legacy") }
+        ))
+        session.setRoomInfo(JSONObject().put("roomId", "legacy"))
+        val view = FrameLayout(host)
+        session.bind(view)
+        assertTrue(session.open(params))
+        attach(view)
+        callbacks.onStateChanged(GameState.LOADING)
+    }
+
+    @Test @Config(qualifiers = "fr-rCA")
+    fun urlAloneUsesTheActivityLocaleAndDoesNotInheritLegacyIdentity() {
+        startWithParams(GameLoadParams(launch.url))
+        val one = game("one")
+        callbacks.onReady(one)
+        val initial = replies.single().second
+        assertEquals("fr-CA", initial.getString("language"))
+        assertEquals(0, initial.getJSONObject("extras").length())
+        assertEquals(2, initial.length())
+        for (key in listOf("GET_USER_INFO", "GET_ROOM_INFO")) {
+            callbacks.onEvent(one, key, null)
+            assertEquals("NOT_CONFIGURED", replies.last().second.getString("error"))
+        }
+        callbacks.onEvent(one, "GET_LANGUAGE", null)
+        assertEquals("fr-CA", replies.last().second.getString("value"))
+        callbacks.onEvent(one, "GET_EXTRAS", JSONObject().put("requestId", "extra"))
+        assertEquals("extra", replies.last().second.getString("requestId"))
+        assertEquals(0, replies.last().second.getJSONObject("value").length())
+        assertTrue(session.updateLanguage("ar-SA"))
+        assertEquals("ar-SA", replies.last().second.getString("language"))
+        assertTrue(session.updateLanguage(null))
+        assertEquals("fr-CA", replies.last().second.getString("language"))
+    }
+
+    @Test fun updatesMergeBeforeReadyAndClearAnAccountWithoutReloading() {
+        assertFalse(session.updateLanguage("en"))
+        val info = GameLoadParams(url = launch.url, roomId = "room",
+            extras = mapOf("mode" to 2, "captain" to true))
+        startWithParams(info)
+        assertTrue(session.updateLanguage("en-IN"))
+        assertTrue(session.updateUser(GameUser(123, nickname = "Nick")))
+        assertTrue(session.updateExtras(mapOf("score" to 101)))
+        assertTrue(replies.isEmpty())
+        val one = game("one")
+        callbacks.onReady(one)
+        val snapshot = replies.single().second
+        assertEquals("en-IN", snapshot.getString("language"))
+        assertEquals("room", snapshot.getString("roomId"))
+        assertEquals("123", snapshot.getJSONObject("user").getString("userId"))
+        assertFalse(snapshot.getJSONObject("user").has("avatar"))
+        assertEquals(2, snapshot.getJSONObject("extras").getInt("mode"))
+        assertEquals(101, snapshot.getJSONObject("extras").getInt("score"))
+        assertTrue(session.updateExtras(mapOf("score" to 101)))
+        assertEquals(1, replies.size)
+        assertTrue(session.updateUser(null))
+        assertFalse(replies.last().second.has("user"))
+        assertFalse(replies.last().second.has("nickname"))
+        assertFalse(replies.last().second.has("userId"))
+        callbacks.onEvent(one, "GET_USER_INFO", null)
+        assertEquals("NOT_CONFIGURED", replies.last().second.getString("error"))
+        assertTrue(session.updateExtras(emptyMap(), replace = true))
+        assertEquals(0, replies.last().second.getJSONObject("extras").length())
+        assertEquals(1, actions.count { it.startsWith("start") || it.startsWith("switch") })
+        session.close()
+        assertFalse(session.updateExtras(mapOf("score" to 1)))
+        session.release()
+        assertFalse(session.updateUser(GameUser("stale")))
+    }
+
+    @Test fun nestedExtrasAreCopiedAndNeverOverrideTopLevelFields() {
+        val nested = mutableListOf<Any?>(null, "original", intArrayOf(1, 2))
+        val json = JSONObject().put("list", org.json.JSONArray().put(3))
+        val extras = mutableMapOf<String, Any?>("data" to mapOf("items" to nested), "json" to json,
+            "userId" to "fake", "language" to "fake", "missing" to null)
+        startWithParams(launch.copy(extras = extras))
+        nested.clear()
+        extras.clear()
+        json.getJSONArray("list").put(9)
+        val one = game("one")
+        callbacks.onReady(one)
+        val sent = replies.single().second
+        assertEquals("42", sent.getString("userId"))
+        assertEquals("zh-CN", sent.getString("language"))
+        val snapshot = sent.getJSONObject("extras")
+        assertTrue(snapshot.has("missing") && snapshot.isNull("missing"))
+        assertEquals(1, snapshot.getJSONObject("json").getJSONArray("list").length())
+        val items = snapshot.getJSONObject("data").getJSONArray("items")
+        assertTrue(items.isNull(0))
+        assertEquals("original", items.getString(1))
+        assertEquals(2, items.getJSONArray(2).getInt(1))
+        snapshot.remove("data")
+        callbacks.onEvent(one, "GET_EXTRAS", null)
+        assertTrue(replies.last().second.getJSONObject("value").has("data"))
+    }
+
+    @Test fun invalidRuntimeDataIsRejectedAtomicallyAndSwitchFailureRestoresExtras() {
+        startWithParams(launch.copy(extras = mapOf("score" to 10)))
+        val one = game("one")
+        callbacks.onReady(one)
+        val cycle = mutableMapOf<String, Any?>()
+        cycle["self"] = cycle
+        for (invalid in listOf(Any(), Double.NaN, Float.POSITIVE_INFINITY, cycle,
+            mapOf(1 to true), "x".repeat(60_001))) {
+            assertFalse(session.updateExtras(mapOf("bad" to invalid)))
+        }
+        assertFalse(session.updateLanguage(" "))
+        assertFalse(session.updateUser(GameUser(" ")))
+        assertEquals(1, replies.size)
+        assertTrue(session.switchGame(GameLoadParams("https://rooms.example/b.json")))
+        assertTrue(session.updateExtras(mapOf("score" to 20)))
+        callbacks.onError(game("two"), IllegalStateException("failed"))
+        callbacks.onEvent(one, "GET_EXTRAS", null)
+        val previous = replies.last().second.getJSONObject("value")
+        assertEquals(1, previous.length())
+        assertEquals(10, previous.getInt("score"))
+        assertSame(one, session.currentGame)
+    }
+
+    @Test fun debugLoggingIsOptInAndDoesNotLogLaunchFields() {
+        val logged = mutableListOf<String>()
+        val quiet = SdkOptions(logger = { logged.add(it) })
+        quiet.log("custom logger")
+        assertEquals(listOf("custom logger"), logged)
+        assertTrue(org.robolectric.shadows.ShadowLog.getLogsForTag("CocosSdk").isEmpty())
+        CocosSdk.init(host.application, SdkOptions(allowedHosts = setOf("rooms.example"), isDebug = true))
+        session.open(launch)
+        val logs = org.robolectric.shadows.ShadowLog.getLogsForTag("CocosSdk")
+        assertTrue(logs.any { it.msg.contains("WAITING_FOR_CONTAINER") })
+        assertFalse(logs.any { it.msg.contains("secret") || it.msg.contains("Player") })
+    }
+
+    @Test fun sameUrlLanguageChangesUseTheLatestDataWithoutReloadingOrExposingUrls() {
+        startWithParams()
+        val one = game("one")
+        callbacks.onEvent(one, "GET_LANGUAGE", JSONObject().put("requestId", "lang"))
+        val changed = launch.copy(language = "ar-SA")
+        assertTrue(session.open(changed))
+        assertEquals(changed, callbacks.loadParams)
+        assertTrue(replies.isEmpty())
+        callbacks.onReady(one)
+        callbacks.onEvent(one, "GET_USER_INFO", null)
+        callbacks.onEvent(one, "GET_ROOM_INFO", null)
+        assertEquals(listOf("GAME_LOAD_PARAMS", "GET_LANGUAGE", "GET_USER_INFO", "GET_ROOM_INFO"),
+            replies.map { it.first })
+        assertEquals("ar-SA", replies[0].second.getString("language"))
+        assertEquals("lang", replies[1].second.getString("requestId"))
+        assertEquals("ar-SA", replies[1].second.getString("value"))
+        val user = replies[2].second.getJSONObject("value")
+        assertEquals("42", user.getString("userId"))
+        assertEquals("Player", user.getString("nickname"))
+        assertEquals("avatar.png", user.getString("avatar"))
+        assertEquals("room-a", replies[3].second.getJSONObject("value").getString("roomId"))
+        assertTrue(session.open(changed))
+        assertEquals(4, replies.size)
+        assertTrue(session.switchGame(changed.copy(language = "id-ID", user = changed.user!!.copy(nickname = "New"))))
+        assertEquals("New", replies.last().second.getString("nickname"))
+        assertEquals("id-ID", replies.last().second.getString("language"))
+        assertEquals(1, actions.count { it.startsWith("start") || it.startsWith("switch") })
+        assertFalse(replies.toString().contains("secret"))
+        assertFalse(changed.toString().contains("secret"))
+    }
+
+    @Test fun invalidParamsAndFailedSwitchDoNotReplaceTheActiveProfile() {
+        startWithParams()
+        val one = game("one")
+        callbacks.onReady(one)
+        val invalid = listOf(launch.copy(language = " "), launch.copy(user = GameUser("")), launch.copy(roomId = ""),
+            launch.copy(user = GameUser("42", "a".repeat(60_000))), launch.copy(url = "https://untrusted.example/g.json"))
+        invalid.forEach { assertFalse(session.open(it)) }
+        assertEquals(invalid.size, received.count { it == "invalid" })
+        val next = launch.copy(url = "https://rooms.example/next.json", language = "fr", user = GameUser(42, "Second"))
+        assertTrue(session.switchGame(next))
+        callbacks.onManifestError(GameConfig("", next.url, fetchGameData = true),
+            GameException(GameErrorCode.MANIFEST, "missing"))
+        assertEquals(launch, callbacks.loadParams)
+        assertTrue(session.open(next))
+        callbacks.onStateChanged(GameState.LOADING)
+        callbacks.onEvent(game("next"), "GET_USER_INFO", null)
+        callbacks.onError(game("next"), IllegalStateException("failed"))
+        assertSame(one, session.currentGame)
+        assertEquals(launch, callbacks.loadParams)
+        callbacks.onEvent(one, "GET_LANGUAGE", null)
+        assertEquals("zh-CN", replies.last().second.getString("value"))
+        assertEquals(2, replies.size)
+        assertTrue(session.open(next))
+        callbacks.onReady(game("next"))
+        assertEquals("Second", replies.last().second.getString("nickname"))
+    }
+
+    @Test fun rebindRetainsParametersAndLegacyLaunchClearsThem() {
+        startWithParams()
+        callbacks.onReady(game("one"))
+        val view = FrameLayout(host)
+        session.bind(view)
+        attach(view)
+        assertEquals(launch, callbacks.loadParams)
+        val one = game("one")
+        callbacks.onReady(one)
+        assertEquals(2, replies.size)
+        assertTrue(session.openUrl(launch.url))
+        assertNull(callbacks.loadParams)
+        callbacks.onEvent(one, "GET_LANGUAGE", null)
+        callbacks.onEvent(one, "GET_USER_INFO", null)
+        callbacks.onEvent(one, "GET_ROOM_INFO", null)
+        assertEquals("en-US", replies[2].second.getString("value"))
+        assertEquals("legacy", replies[3].second.getJSONObject("value").getString("userId"))
+        assertEquals("legacy", replies[4].second.getJSONObject("value").getString("roomId"))
+        session.open(launch)
+        session.close()
+        assertNull(callbacks.loadParams)
+        session.release()
+        assertFalse(session.open(launch))
+    }
+
+    @Test fun failedQueuedSwitchDeliversTheVisibleScenesInitialProfileExactlyOnce() {
+        startWithParams()
+        session.open(launch.copy(url = "https://rooms.example/b.json", language = "th-TH"))
+        callbacks.onReady(game("one"))
+        assertTrue(replies.isEmpty())
+        callbacks.onError(game("two"), IllegalStateException("failed switch"))
+        assertEquals("one", session.currentGame?.id)
+        assertEquals("GAME_LOAD_PARAMS", replies.single().first)
+        assertEquals("zh-CN", replies.single().second.getString("language"))
+        session.open(launch.copy(url = "https://rooms.example/c.json"))
+        callbacks.onError(game("three"), IllegalStateException("failed switch"))
+        assertEquals(1, replies.size)
+    }
+
+    @Test fun changingToLegacyModeWhileLoadingClearsTheScriptSnapshot() {
+        startWithParams()
+        assertTrue(session.openUrl(launch.url))
+        callbacks.onReady(game("one"))
+        assertNull(callbacks.loadParams)
+        assertEquals(listOf("start ", "send GAME_LOAD_PARAMS"), actions)
+        assertTrue(replies.isEmpty())
+    }
+
+    @Test fun selectingAnotherUrlDuringSceneLoadOnlyPublishesTheFinalChoice() {
+        startWithParams()
+        callbacks.onEvent(game("one"), "GET_LANGUAGE", null)
+        val next = launch.copy(url = "https://rooms.example/next.json", language = "es")
+        session.open(next)
+        session.open(next.copy(language = "pt-BR"))
+        callbacks.onReady(game("one"))
+        assertTrue(replies.isEmpty())
+        callbacks.onReady(game("next"))
+        assertEquals("pt-BR", replies.single().second.getString("language"))
+        assertEquals(listOf("next"), received)
+        assertEquals(1, actions.count { it.startsWith("switch") })
+    }
+
     @Test fun descriptorUrlHonorsHostChecksDeduplicationEventsAndClose() {
         CocosSdk.init(host.application, SdkOptions(allowedHosts = setOf("rooms.example")))
         val view = FrameLayout(host)

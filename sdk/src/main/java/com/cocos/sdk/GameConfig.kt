@@ -52,12 +52,20 @@ data class SdkOptions(
     val getLanguage: (() -> String?)? = null,
     /** Show Creator's startup logo when initializing a new engine. Game loading progress is independent. */
     val showSplashScreen: Boolean = true,
+    /** Log SDK state and cache diagnostics to Logcat. Never logs user or launch fields. */
+    val isDebug: Boolean = false,
     val logger: ((String) -> Unit)? = null
 ) {
     constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, logger: ((String) -> Unit)?) :
         this(maxCacheBytes, maxRetries, allowedHosts, gameDataParser = null, logger = logger)
 
-    // Preserve the previous positional constructor, including Java callers.
+    // Keep the previous positional constructors and the trailing logger lambda.
+    constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, gameDataParser: GameDataParser?,
+        getUserInfo: (() -> JSONObject?)?, getEnv: (() -> String?)?, getLanguage: (() -> String?)?,
+        showSplashScreen: Boolean, logger: ((String) -> Unit)?) :
+        this(maxCacheBytes, maxRetries, allowedHosts, gameDataParser, getUserInfo, getEnv, getLanguage,
+            showSplashScreen, false, logger)
+
     constructor(maxCacheBytes: Long, maxRetries: Int, allowedHosts: Set<String>, gameDataParser: GameDataParser?,
         getUserInfo: (() -> JSONObject?)?, getEnv: (() -> String?)?, getLanguage: (() -> String?)?,
         logger: ((String) -> Unit)?) :
@@ -75,7 +83,12 @@ data class SdkOptions(
         }
     }
 
+    internal fun debug(message: String) {
+        if (isDebug) android.util.Log.d("CocosSdk", message)
+    }
+
     internal fun log(message: String) {
+        debug(message)
         try {
             logger?.invoke(message)
         } catch (_: Exception) {

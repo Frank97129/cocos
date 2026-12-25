@@ -2,7 +2,7 @@
 
 Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-**1.6.0** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
+**1.8.0** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
 
 ## 用一个 JSON 地址打开游戏
 
@@ -11,22 +11,103 @@ Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 ```kotlin
 CocosSdk.init(this, SdkOptions(
     allowedHosts = setOf("rooms.example.com", "cdn.example.com"),
-    showSplashScreen = false
+    showSplashScreen = false,
+    isDebug = false
 ))
 ```
+
+`isDebug` 默认关闭。开启后以 `CocosSdk` 标签输出会话状态和缓存诊断信息，日志不包含 URL 或用户参数。自定义 `logger` 仍可单独使用。
 
 `showSplashScreen` 默认是 `true`。设为 `false` 会跳过新引擎启动时的 Creator 标志。两种启动方式都生效，游戏内的过场和 Android 系统启动画面不受影响。已有会话时请勿再次初始化。
 
 SDK 静默下载和校验，嵌入房间时会等文件就绪后再添加游戏画面。嵌入和全屏模式均不显示 SDK 转圈或进度条。`onProgress` 仍分别上报下载和场景加载进度。游戏可以在入口场景中自行展示专属加载界面。
 
+### 只有 URL 必填
+
+`GameLoadParams` 不依赖房间和登录账号。传入接口返回的 HTTPS 地址即可按游客身份启动，语言默认取当前 Activity 的应用语言。
+
 ```kotlin
 val session = CocosSdk.createSession(activity, gameContainer, listener)
-session.openUrl(gameJsonUrl)       // 房间接口返回的 HTTPS 地址
-session.openUrl(nextGameJsonUrl)   // 换游戏时传入新地址
-session.release()                  // 离开房间
+session.open(GameLoadParams(url = gameJsonUrl))
 ```
 
-宿主用专用的 `FrameLayout` 决定显示位置和大小。需要铺满房间时设置宽高为 `match_parent`，将游戏容器放在背景之后、座位和聊天之前。打开操作异步完成，通过 `onProgress`、`onReady`、`onGameDataError`、`onManifestError` 和 `onError` 接收结果。活动会话内连续传同一地址会去重，发布新版本时可更换 URL 或加版本查询参数。重新打开时需联网获取配置，校验通过的本地文件会复用。
+语聊房可在打开时提供公开的用户资料、房间 ID 和游戏自定义参数。用户 ID 支持 String 和 Int，游戏端收到字符串。以下示例复用上面创建的会话。
+
+```kotlin
+val params = GameLoadParams(
+    url = gameJsonUrl,
+    language = currentLanguageTag,
+    user = GameUser(userId = userId, nickname = nickname, avatar = avatar),
+    roomId = roomId,
+    extras = mapOf(
+        "roundId" to roundId,
+        "gameMode" to 2,
+        "isRoomOwner" to true
+    )
+)
+session.open(params)
+```
+
+| 字段 | 省略时的行为 |
+| --- | --- |
+| `language` | 打开时读取 Activity 当前语言，如 `zh-CN`。宿主自行管理语言时可显式传入 |
+| `user` | 游客模式。提供 GameUser 时仅 userId 必填，昵称和头像可省略 |
+| `roomId` | 无房间，适合独立游戏 |
+| `extras` | 默认空对象，业务字段始终位于 extras 内部 |
+
+### 运行时更新
+
+在主线程调用。使用 `open(GameLoadParams(...))` 后，下面的方法会更新最近选择的游戏，等待容器和加载期间的变更会在场景就绪时一起下发。更新语言或用户不会重启游戏。宿主负责报告变化，游戏负责刷新文本和界面。
+
+```kotlin
+session.updateLanguage("ar-SA")
+session.updateLanguage(null) // 重新读取当前 Activity 的语言
+session.updateUser(GameUser("123", nickname = "New name"))
+session.updateUser(null)     // 清空用户，切回游客
+session.updateExtras(mapOf("score" to 100)) // 保留 roundId 等其他字段
+session.updateExtras(emptyMap(), replace = true) // 清空全部扩展字段
+```
+
+- `updateExtras` 默认按顶层键合并。同名键的值整体替换，传入 null 会保留该键且值为 JSON null。使用 `replace = true` 可替换整份扩展数据。
+- 支持字符串键的 Map、List、数组、JSONObject、JSONArray、字符串、布尔值、常用整数、有限浮点数和 null。嵌套深度最多 24 层。SDK 在调用时复制数据，之后修改原始集合不会影响游戏。长整型业务 ID 建议传字符串。
+- 显式设置的语言、用户 ID 和房间 ID 不得为空白。整份公开参数序列化后最多 60,000 个字符，包含兼容字段。无效数据返回 `false`，触发 `onGameDataError`，保留原参数。没有选中 GameLoadParams、会话关闭或释放时，更新方法返回 `false`。
+- 同一 URL 再次调用 `open(params)` 会替换全部参数，完全相同的内容会去重。同房间换游戏使用 `session.switchGame(nextParams)`，为新游戏传入它自己的完整参数。若切换失败且原场景仍运行，SDK 恢复原参数。离房或切换账号时调用 `session.release()`。
+- 游戏配置 URL 和查询签名不会作为启动参数发给游戏，用户信息和 extras 不进入资源缓存键。只传游戏需要的公开数据，勿将登录凭据或完整接口响应放入 extras。
+- 老入口 `session.openUrl(url)` 仍沿用初始化回调和 `setRoomInfo`。同一 URL 改用老入口时，之前显式传入的参数会清空。使用 GameLoadParams 时不会读回旧用户或旧房间。
+
+### 游戏接收参数
+
+独立下载的游戏在入口组件中监听 Creator 的 `game` 事件。场景就绪后会收到首次通知，后续每次有效更新都会收到完整的只读快照。
+
+```ts
+import { game } from 'cc';
+
+type LaunchInfo = Readonly<{
+    language: string;
+    roomId?: string;
+    user?: Readonly<{ userId: string; nickname?: string; avatar?: string }>;
+    extras: Readonly<Record<string, unknown>>;
+}>;
+
+// 以下方法放入游戏组件类
+onEnable() {
+    game.on('GAME_LOAD_PARAMS', this.onParams, this);
+}
+
+onDisable() {
+    game.off('GAME_LOAD_PARAMS', this.onParams, this);
+}
+
+private onParams(params: LaunchInfo | null) {
+    const nickname = params?.user?.nickname ?? '';
+    const score = params?.extras.score ?? 0;
+    // 更新语言、昵称和分数。用户或房间缺省时请清除对应的旧界面数据。
+}
+```
+
+共用启动工程的组件也可从 `Bootstrap.ts` 导入 `getGameLoadParams()`，在场景 `onLoad` 同步读取快照。请勿在模块顶层读取。加载中发生的更新以场景就绪后的通知为准。`hostEvents` 也会收到同名通知，选择一种监听即可。
+
+宿主用专用的 `FrameLayout` 决定显示位置和大小。需要铺满房间时设置宽高为 `match_parent`，将游戏容器放在背景之后、座位和聊天之前。打开操作异步完成，通过 `onProgress`、`onReady`、`onGameDataError`、`onManifestError` 和 `onError` 接收结果。活动会话内连续传同一地址会复用当前游戏，发布新版本时可更换 URL 或加版本查询参数。重新打开时需联网获取配置，校验通过的本地文件会复用。
 
 ### 语聊房全屏游戏与四边安全距离
 
@@ -39,7 +120,7 @@ fun dp(value: Int) = (value * density + 0.5f).toInt()
 
 // 示例尺寸。建议在房间完成布局后按实际遮挡范围设置。
 session.setSafeArea(left = dp(12), top = dp(208), right = dp(12), bottom = dp(160))
-session.openUrl(gameJsonUrl)
+session.open(params)  // 使用上面的 GameLoadParams
 ```
 
 四个参数是相对游戏画面四条边向内的距离，单位均为 **px**。每次调用替换全部四边，省略的边为 0。系统栏、刘海和业务控件的遮挡由宿主一起计算，重叠部分只计一次。建议先设置再打开游戏，确保首帧适配。麦位展开、公屏收起或屏幕方向变化时，在布局完成后再次调用，无需重新打开游戏。例如，下面的示例假定麦位和公屏可见，且游戏容器无 padding。
@@ -118,11 +199,11 @@ node tools/publish-native.mjs game-17.json export/game_puzzle dist/puzzle-abc12
 
 SDK 从主 JSON 所在的目录按 `<bundleName>.<version>.files.json` 查找清单，不转发主 URL 的查询参数。也可让接口直接返回完整清单的 HTTPS 地址，节省一次请求。包含脚本的清单最多 8 MiB，最多 10,000 个文件，单个入口脚本最多 32 MiB，整包最多 512 MiB。换版本或地址时重新生成清单。游戏可通过 `game.emit('<bundleName>:exit')` 通知宿主退出。
 
-`openUrl` 要求显式配置 `allowedHosts`，配置和资源域名都需列入。使用自有 HTTPS 服务，禁止重定向。HTTP 资源目录仅建议用于允许明文流量的测试环境，摘要必须来自可信 HTTPS 配置或本地测试清单。校验可以发现内容不匹配，不能防止可信发布端被替换。脚本具有原生 JSB 访问能力，请限定发布权限，勿使用用户上传的脚本。上线前核对目标渠道的[动态代码加载要求](https://developer.android.com/privacy-and-security/risks/dynamic-code-loading)。
+`open(params)` 和 `openUrl` 要求显式配置 `allowedHosts`，配置和资源域名都需列入。使用自有 HTTPS 服务，禁止重定向。HTTP 资源目录仅建议用于允许明文流量的测试环境，摘要必须来自可信 HTTPS 配置或本地测试清单。校验可以发现内容不匹配，不能防止可信发布端被替换。脚本具有原生 JSB 访问能力，请限定发布权限，勿使用用户上传的脚本。上线前核对目标渠道的[动态代码加载要求](https://developer.android.com/privacy-and-security/risks/dynamic-code-loading)。
 
 ### 缓存与校验
 
-1. `openUrl` 在 SDK 工作线程读取配置和文件清单，检查来源、包名、版本、入口、文件路径及大小上限。清单中的脚本必须是唯一且与版本匹配的 `index.<version>.js`。
+1. `open(params)` 和 `openUrl` 在 SDK 工作线程读取配置和文件清单，检查来源、包名、版本、入口、文件路径及大小上限。清单中的脚本必须是唯一且与版本匹配的 `index.<version>.js`。
 2. SDK 用资源地址、包名、版本和按路径排序的文件记录计算缓存键。实际目录为 `filesDir/cocos-sdk/v1/<缓存键>/<bundleName>/`，配置 URL 的查询参数不参与计算。
 3. 命中时复核目录内的文件集合、大小、SHA-256 和场景配置，全部通过就从本地启动。文件缺失、被改动或多出未知文件时，重新下载整包。正在挂载的包受保护。
 4. 首次下载或换版本时先写入 `staging/`。先检查 Creator 配置，再逐个下载文件，边写边计算 SHA-256。全部通过后才原子移动目录并把本地路径交给引擎。校验错误或取消会清理临时文件，下载失败不会用半包启动。
@@ -159,7 +240,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.6.0")
+    implementation("io.github.frank97129:cocos-sdk:1.8.0")
 }
 ```
 
@@ -262,33 +343,34 @@ private fun leaveRoom() {
 
 ### 从旧版本升级
 
-1.3.0 的 `session.open(GameConfig("slot", url))`、`switchGame(config)` 等源码可继续使用。升级时请重新编译依赖 SDK 的模块。1.4.0 开始 GameSession 自动处理宿主查询，1.6.0 新增查询 `GET_GAME_VIEW_INFO` 和通知 `GAME_VIEW_INFO_CHANGED`，请避免将这些名称用于其他业务。
+1.3.0 的 `session.open(GameConfig("slot", url))`、`switchGame(config)` 等源码可继续使用。升级时请重新编译依赖 SDK 的模块。1.4.0 开始 GameSession 自动处理宿主查询，1.6.0 新增查询 `GET_GAME_VIEW_INFO` 和通知 `GAME_VIEW_INFO_CHANGED`，1.7.0 新增通知 `GAME_LOAD_PARAMS`，1.8.0 新增查询 `GET_EXTRAS`。请避免将这些名称用于其他业务。
+
+1.8.0 保留 1.7.0 的平铺参数构造方式，推荐改用 `user = GameUser(...)`。原先对参数调用 `copy(nickname = ...)` 的地方改用 `session.updateUser(...)` 或 `params.copy(user = ...)`。已登录时游戏仍能读取顶层的 `userId`、`nickname`、`avatar`，新游戏请使用 `params.user`。
 
 原来的 `CocosSdk.openIn(activity, container, config, listener)`、`CocosSdk.switchGame(next, listener)`、`CocosSdk.close(listener)` 仍可使用，需要已挂载的容器和每次进房独立的监听器。使用 GameSession 后请在对应会话上操作，避免和全局接口混用。全屏入口仍为 `CocosSdk.open(activity, config, listener)`。
 
 ## 游戏主动获取宿主参数
 
-应用级配置可放在 Application 的 `onCreate`。调用 `init` 不会联网或启动引擎。只使用应用级数据源，避免在全局回调里持有 Activity、View 或房间对象。若要修改选项，先关闭所有游戏和等待中的会话。
+使用 `GameLoadParams` 时，用户、房间和语言查询直接读取当前场景的参数。环境名等全局信息仍可放在 `Application.onCreate()` 的 `SdkOptions` 中。旧版入口可以继续使用 `getUserInfo` 和 `getLanguage` 回调，请避免在全局回调里持有 Activity、View 或房间对象。
 
 ```kotlin
 CocosSdk.init(application = this, options = SdkOptions(
     allowedHosts = setOf("cdn.example.com"),
-    getUserInfo = { JSONObject().put("uid", "u123") },
-    getEnv = { "test" },
-    getLanguage = { "zh-CN" }
+    getEnv = { "test" }
 ))
 ```
 
-游戏组件通过 Bootstrap 导出的 `sendGameEvent` 发起查询。SDK 使用同名 `HOST_EVENT` 回复。以下六个查询由 GameSession 自动处理，其他业务消息继续交给 `listener.onEvent`。
+游戏组件通过 Bootstrap 导出的 `sendGameEvent` 发起查询。SDK 使用同名 `HOST_EVENT` 回复。以下七个查询由 GameSession 自动处理，其他业务消息继续交给 `listener.onEvent`。
 
 | 事件名 | 成功时的 `data.value` |
 | --- | --- |
 | `GET_GAME_INFO` | 当前已加载游戏的 `id`、`title`、`version`、`scene`、`engineVersion` |
 | `GET_GAME_VIEW_INFO` | 游戏画面的 `width`、`height` 和 `safeArea`，单位 px。未设置时四边均为 0 |
-| `GET_USER_INFO` | `getUserInfo` 返回的公开用户字段 |
-| `GET_ROOM_INFO` | 当前 `session.setRoomInfo(json)` 保存的快照，最多 60,000 个字符。传 null 清空，离房 release 时自动清空 |
+| `GET_USER_INFO` | `user` 中的公开字段。游客返回 `NOT_CONFIGURED`。旧入口使用 `getUserInfo` 回调 |
+| `GET_EXTRAS` | 当前游戏自定义字段，未配置时返回空对象 |
+| `GET_ROOM_INFO` | 含 `roomId` 的对象。无房间时返回 `NOT_CONFIGURED`。旧入口使用 `session.setRoomInfo(json)` 保存的快照，最多 60,000 个字符。传 null 清空，离房 release 时自动清空 |
 | `GET_ENV` | `getEnv` 返回的环境名 |
-| `GET_LANGUAGE` | `getLanguage` 返回的语言代码，默认使用系统语言标签 |
+| `GET_LANGUAGE` | 当前启动参数的 `language`。旧入口使用 `getLanguage` 回调，默认使用系统语言标签 |
 
 示例放在游戏组件中。先注册监听，再发送请求。组件禁用时解除监听。下方的 `requestId` 是自选的业务标识，建议使用 128 字符以内的字符串。Bootstrap 会独立管理场景编号。
 

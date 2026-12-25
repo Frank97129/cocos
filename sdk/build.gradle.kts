@@ -133,7 +133,8 @@ tasks.withType<com.android.build.gradle.tasks.BundleAar>().configureEach {
             bootstrap.resolve("application.js").readText().contains("showSplashScreen") &&
             bootstrap.resolve("assets/main/index.js").readText().let {
                 it.contains("OPEN_GAME") && it.contains("scriptBundle") && it.contains("Missing local bundle script") &&
-                    it.contains("roomSafeArea") && it.contains("GAME_VIEW_INFO_CHANGED")
+                    it.contains("roomSafeArea") && it.contains("GAME_VIEW_INFO_CHANGED") &&
+                    it.contains("GAME_LOAD_PARAMS") && it.contains("getGameLoadParams")
             }) {
             "Export the Creator Bootstrap and run tools/build-native.ps1 before packaging"
         }

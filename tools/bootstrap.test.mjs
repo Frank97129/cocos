@@ -52,6 +52,7 @@ test('exported launcher reads the splash flag before game.init and preserves Cre
 function launch({ config = {}, failImport = false, design = { width: 720, height: 1280 }, areas = [] } = {}) {
   let currentScene;
   const atActivation = [];
+  const paramsAtActivation = [];
   const messages = [];
   const bundles = new Map([['internal', {}]]);
   const released = [];
@@ -101,6 +102,7 @@ function launch({ config = {}, failImport = false, design = { width: 720, height
         before();
         currentScene = scene.scene;
         atActivation.push(areas.map(area => area.symmetric));
+        paramsAtActivation.push(api.getGameLoadParams());
         done(null, scene);
       },
     },
@@ -134,7 +136,7 @@ function launch({ config = {}, failImport = false, design = { width: 720, height
   const open = (requestId, payload) => bridge.onNative(requestId === 1 ? 'OPEN_GAME' : 'SWITCH_GAME',
     JSON.stringify({ requestId, scene: 'Start', engineVersion: '3.8.7', ...payload }));
   const request = (requestId, name) => open(requestId, { md5Version: 'abc', bundleUrl: directory + name });
-  return { bridge, api, messages, request, released, loader, cc, scripts, imports, open, installed, sceneLoads, resolutions, atActivation };
+  return { bridge, api, messages, request, released, loader, cc, scripts, imports, open, installed, sceneLoads, resolutions, atActivation, paramsAtActivation };
 }
 
 test('two games use only their installed scripts, reuse registered modules and switch exit handlers', async () => {
@@ -329,6 +331,88 @@ test('first runtime inset update opts into full-room layout for a landscape game
     data: { width: 1920, height: 1080, safeArea: { left: 26, top: 0, right: 17, bottom: 12 } } }));
   assert.deepEqual(resolutions.at(-1), [1280, 720, 'height']);
   loader.onDestroy();
+});
+
+test('launch parameters are ready at scene activation and survive a failed switch', async () => {
+  const { open, loader, api, paramsAtActivation, messages } = launch();
+  const profile = { roomId: 'room-a', userId: '42', nickname: 'Player', avatar: 'a.png', language: 'zh-CN' };
+  assert.equal(api.getGameLoadParams(), null);
+  open(1, { ...first, loadParams: profile });
+  await finish();
+  assert.deepEqual({ ...paramsAtActivation[0] }, profile);
+  assert.ok(Object.isFrozen(api.getGameLoadParams()));
+  open(2, { ...second, scene: 'Missing', loadParams: { ...profile, userId: 'new' } });
+  await finish();
+  assert.equal(messages.at(-1)[0], 'GAME_ERROR');
+  assert.equal(api.getGameLoadParams().userId, '42');
+  open(3, { ...second, loadParams: { ...profile, language: 'pt-BR' } });
+  await finish();
+  assert.equal(paramsAtActivation[1].language, 'pt-BR');
+  open(4, first);
+  await finish();
+  assert.equal(paramsAtActivation[2], null);
+  loader.onDestroy();
+});
+
+test('standalone guest launch and later nested updates use immutable snapshots on both event channels', async () => {
+  const { open, loader, api, cc, bridge, paramsAtActivation, sceneLoads } = launch();
+  const guest = { language: 'zh-CN', extras: {} };
+  open(1, { ...first, loadParams: guest });
+  await finish();
+  assert.equal(JSON.stringify(paramsAtActivation[0]), JSON.stringify(guest));
+  assert.ok(Object.isFrozen(paramsAtActivation[0].extras));
+  const user = { userId: '42', nickname: 'Player' };
+  const extras = { seats: [{ team: 2, status: [true, null, 'ready'] }], roomId: 'extra-only' };
+  const joined = { language: 'pt-BR', user, roomId: 'room-a', extras, ...user, avatar: '' };
+  let eventParams, hostParams;
+  cc.game.on('GAME_LOAD_PARAMS', data => { eventParams = data; });
+  api.hostEvents.on('HOST_EVENT', event => { hostParams = event.data; });
+  const push = data => bridge.onNative('HOST_EVENT', JSON.stringify({ name: 'GAME_LOAD_PARAMS', data }));
+  push(joined);
+  assert.equal(eventParams, api.getGameLoadParams());
+  assert.equal(eventParams, hostParams);
+  assert.equal(JSON.stringify(eventParams), JSON.stringify(joined));
+  assert.equal(eventParams.user.userId, eventParams.userId);
+  assert.equal(eventParams.roomId, 'room-a');
+  assert.equal(eventParams.extras.roomId, 'extra-only');
+  const previous = eventParams;
+  for (const node of [previous, previous.user, previous.extras, previous.extras.seats,
+    previous.extras.seats[0], previous.extras.seats[0].status]) assert.ok(Object.isFrozen(node));
+  assert.throws(() => { previous.extras.seats[0].team = 1; }, TypeError);
+  assert.throws(() => { previous.user.nickname = 'changed'; }, TypeError);
+  assert.equal(Object.isFrozen(user), false);
+  assert.equal(Object.isFrozen(extras.seats), false);
+  push(guest);
+  assert.equal(eventParams, hostParams);
+  assert.equal(JSON.stringify(api.getGameLoadParams()), JSON.stringify(guest));
+  assert.equal(previous.user.nickname, 'Player');
+  assert.equal(sceneLoads.length, 1);
+  open(2, { ...second, loadParams: joined });
+  await finish();
+  assert.ok(Object.isFrozen(paramsAtActivation[1].user));
+  assert.ok(Object.isFrozen(paramsAtActivation[1].extras.seats[0].status));
+  loader.onDestroy();
+});
+
+test('downloaded games get the current language via cc.game and clearing the profile removes it', async () => {
+  const { open, loader, bridge, cc, api, sceneLoads } = launch();
+  const profile = { roomId: 'r1', userId: 'u1', nickname: '', avatar: '', language: 'ar-SA' };
+  open(1, { ...first, loadParams: profile });
+  await finish();
+  const updates = [];
+  const push = data => bridge.onNative('HOST_EVENT', JSON.stringify({ name: 'GAME_LOAD_PARAMS', data }));
+  cc.game.on('GAME_LOAD_PARAMS', params => updates.push(params?.language ?? null));
+  push(profile);
+  push({ ...profile, language: 'en-IN' });
+  assert.equal(api.getGameLoadParams().language, 'en-IN');
+  assert.equal(sceneLoads.length, 1);
+  push(null);
+  assert.equal(api.getGameLoadParams(), null);
+  push(profile);
+  loader.onDestroy();
+  assert.equal(api.getGameLoadParams(), null);
+  push(profile);
+  assert.deepEqual(updates, ['ar-SA', 'en-IN', null, 'ar-SA']);
 });
 
 test('host queries keep business ids separate from the current scene generation', async () => {

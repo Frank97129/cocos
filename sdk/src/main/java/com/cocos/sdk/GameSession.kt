@@ -19,9 +19,11 @@ class GameSession internal constructor(
     private var lifetime: CocosSdk.HostObserver? = null
     private var listener: GameListener? = listener
     private var events: Events? = null
-    private var desired: GameConfig? = null
-    private var submitted: GameConfig? = null
-    private var active: GameConfig? = null
+    // A switch can fail while the old scene stays alive. Keep each scene's data with its selection.
+    private data class Selection(val config: GameConfig, val params: GameLoadParams? = null)
+    private var desired: Selection? = null
+    private var submitted: Selection? = null
+    private var active: Selection? = null
     private var roomInfo: String? = null
     private var muted: Boolean? = null
     private var requestedArea: GameSafeArea? = null
@@ -41,6 +43,7 @@ class GameSession internal constructor(
         private set(value) {
             if (field == value) return
             field = value
+            if (CocosSdk.options.isDebug) CocosSdk.options.debug("Game state: $value")
             main.removeCallbacks(publishState)
             if (value != GameState.RELEASED) main.post(publishState)
         }
@@ -118,16 +121,44 @@ class GameSession internal constructor(
     fun open(gameData: JSONObject): Boolean = openData { gameData }
 
     /** Fetch a seven-field native export descriptor on the SDK worker. Closing cancels the request. */
-    fun openUrl(url: String): Boolean {
+    fun openUrl(url: String): Boolean = openRemote(url, null)
+
+    /** Capture the current app language, room and user when selecting the game. */
+    fun open(params: GameLoadParams): Boolean = openRemote(params.url, params)
+
+    private fun openRemote(url: String, params: GameLoadParams?): Boolean {
         if (!usable() || state == GameState.CLOSING) return false
         val config = GameConfig("", url, fetchGameData = true)
-        try {
+        val snapshot = try {
             config.validateReference(CocosSdk.options)
+            params?.snapshot(appLanguage())
         } catch (_: Exception) {
-            listener?.onGameDataError(GameException(GameErrorCode.MANIFEST, "Invalid game JSON URL"))
+            val message = if (params == null) "Invalid game JSON URL" else "Invalid game load parameters"
+            listener?.onGameDataError(GameException(GameErrorCode.MANIFEST, message))
             return false
         }
-        return open(config)
+        return select(Selection(config, snapshot))
+    }
+
+    private fun appLanguage(): String = host.get()?.resources?.configuration?.locales?.get(0)?.toLanguageTag()
+        ?: java.util.Locale.getDefault().toLanguageTag()
+
+    /** Apply a new language without reloading. Null reads the Activity locale again. */
+    fun updateLanguage(language: String?): Boolean = updateParams { it.copy(language = language) }
+
+    /** Replace the public profile. Null returns the game to guest mode. */
+    fun updateUser(user: GameUser?): Boolean = updateParams { it.copy(user = user) }
+
+    /** Merge top-level keys. Pass replace = true to replace all extras, including clearing them. */
+    @JvmOverloads
+    fun updateExtras(extras: Map<String, Any?>, replace: Boolean = false): Boolean = updateParams {
+        it.copy(extras = if (replace) extras else it.extras + extras)
+    }
+
+    private inline fun updateParams(change: (GameLoadParams) -> GameLoadParams): Boolean {
+        if (!usable() || state == GameState.CLOSING) return false
+        val current = desired?.params ?: return false
+        return open(change(current))
     }
 
     /** Short room payloads only. Decode large publisher manifests on a worker with GameConfig.fromJson. */
@@ -155,24 +186,37 @@ class GameSession internal constructor(
     }
 
     /** Repeated calls are idempotent. A different target switches the running game. */
-    fun open(config: GameConfig): Boolean {
+    fun open(config: GameConfig): Boolean = select(Selection(config))
+
+    private fun select(next: Selection): Boolean {
         if (!usable()) return false
         if (state == GameState.CLOSING) return false
         val activity = host.get() ?: return false
-        if (desired == config) return true
+        if (desired == next) return true
         if (!CocosSdk.select(this, activity)) return false
         if (lifetime == null) lifetime = CocosSdk.HostObserver(activity.application, host, ::release)
         epoch++
-        desired = config
+        desired = next
         if (events == null) {
             state = GameState.WAITING_FOR_CONTAINER
             container.watch()
+        } else if (submitted?.config == next.config) {
+            // A locale/profile change does not change the resource or restart the scene.
+            if (state == GameState.LOADING && submitted?.params != next.params) {
+                events?.loadParamsChanged = true
+            }
+            submitted = next
+            if (state == GameState.READY) {
+                active = next
+                events?.publishLoadParams()
+            }
         } else if (state != GameState.LOADING) {
-            switchNow(config)
+            switchNow(next)
         }
         return true
     }
 
+    fun switchGame(params: GameLoadParams): Boolean = open(params)
     fun switchGame(config: GameConfig): Boolean = open(config)
     fun switchGame(gameData: JSONObject): Boolean = open(gameData)
     fun switchGame(gameData: String): Boolean = open(gameData)
@@ -241,12 +285,13 @@ class GameSession internal constructor(
 
     private fun start(view: FrameLayout) {
         if (!usable() || events != null) return
-        val config = desired ?: return
+        val selection = desired ?: return
+        val config = selection.config
         val activity = host.get() ?: return
         val callbacks = Events()
         events = callbacks
         measureGameView(view)
-        submitted = config
+        submitted = selection
         state = GameState.RESOLVING
         if (!runtime.start(activity, view, config, callbacks)) {
             reset(notify = false)
@@ -257,12 +302,13 @@ class GameSession internal constructor(
         if (events === callbacks) muted?.let(runtime::mute)
     }
 
-    private fun switchNow(config: GameConfig) {
+    private fun switchNow(selection: Selection) {
         val callbacks = events ?: return
         callbacks.pendingQueries.clear()
-        submitted = config
+        callbacks.loadParamsChanged = false
+        submitted = selection
         state = GameState.RESOLVING
-        if (!runtime.switch(config, callbacks)) restart()
+        if (!runtime.switch(selection.config, callbacks)) restart()
     }
 
     private fun restart() {
@@ -275,7 +321,15 @@ class GameSession internal constructor(
         // Components may ask for data in onLoad(), before the bridge allows HOST_EVENT.
         val pendingQueries = ArrayDeque<HostQuery>()
         override val roomSafeArea get() = requestedArea != null
+        override val loadParams get() = submitted?.params
+        var loadParamsChanged = false
+        private var awaitingInitialParams = false
         private var deliveredViewInfo: GameViewInfo? = null
+
+        fun publishLoadParams() {
+            if (events !== this || state != GameState.READY) return
+            awaitingInitialParams = !runtime.send("GAME_LOAD_PARAMS", active?.params?.publicFields())
+        }
 
         fun publishViewInfo() {
             if (!roomSafeArea || events !== this || state != GameState.READY) return
@@ -301,12 +355,16 @@ class GameSession internal constructor(
             currentGame = game
             active = submitted
             val next = desired ?: return
+            // If the queued switch fails, this scene will remain on screen and still needs its first update.
+            deliveredViewInfo = null
+            awaitingInitialParams = active?.params != null || loadParamsChanged
+            loadParamsChanged = false
             if (next != active) {
                 switchNow(next)
                 return
             }
             state = GameState.READY
-            deliveredViewInfo = null
+            if (awaitingInitialParams) publishLoadParams()
             publishViewInfo()
             listener?.onReady(game)
             while (pendingQueries.isNotEmpty() && events === this && state == GameState.READY) {
@@ -316,7 +374,8 @@ class GameSession internal constructor(
 
         override fun onEvent(game: Game, name: String, data: Any?) {
             val target = submitted ?: return
-            if (events !== this || desired != target || (!target.fetchGameData && game.id != target.gameId)) return
+            if (events !== this || desired != target) return
+            if (!target.config.fetchGameData && game.id != target.config.gameId) return
             if (name !in HostQuery.names) {
                 listener?.onEvent(game, name, data)
                 return
@@ -330,14 +389,14 @@ class GameSession internal constructor(
         private fun answer(game: Game, query: HostQuery) {
             if (!usable()) return
             val token = epoch
-            val response = query.reply(game, roomInfo, CocosSdk.options, viewInfo)
+            val response = query.reply(game, roomInfo, CocosSdk.options, viewInfo, active?.params)
             // A provider may have closed the room or selected another game synchronously.
             if (events !== this || token != epoch || state != GameState.READY || !usable()) return
             if (!runtime.send(query.name, response)) runtime.send(query.name, query.error("RESPONSE_TOO_LARGE"))
         }
 
         override fun onManifestError(config: GameConfig, error: GameException) {
-            if (events !== this || config != submitted) return
+            if (events !== this || config != submitted?.config) return
             failed(error) { it.onManifestError(config, error) }
         }
 
@@ -363,6 +422,7 @@ class GameSession internal constructor(
                 submitted = active
                 desired = active
                 state = GameState.READY
+                if (awaitingInitialParams) publishLoadParams()
                 publishViewInfo()
             }
             listener?.let(notify)
@@ -376,6 +436,7 @@ class GameSession internal constructor(
 
 internal interface SessionEvents : GameListener {
     val roomSafeArea: Boolean get() = false
+    val loadParams: GameLoadParams? get() = null
 }
 
 internal interface SessionRuntime {

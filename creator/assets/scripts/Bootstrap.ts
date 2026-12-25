@@ -2,12 +2,34 @@ import { _decorator, AssetManager, assetManager, Canvas, Component, director, Ev
     ResolutionPolicy, SafeArea, SceneAsset, UITransform, view, Widget } from 'cc';
 import { NATIVE } from 'cc/env';
 
+export type GameExtraValue = string | number | boolean | null | readonly GameExtraValue[] |
+    { readonly [key: string]: GameExtraValue };
+
+export interface GameUser {
+    readonly userId: string;
+    readonly nickname?: string;
+    readonly avatar?: string;
+}
+
+/** Public per-launch data. The descriptor URL stays on Android. */
+export interface GameLoadParams {
+    readonly language: string;
+    readonly roomId?: string;
+    readonly user?: GameUser;
+    readonly extras: { readonly [key: string]: GameExtraValue };
+    // Flat fields are retained for existing games when a user is present.
+    readonly userId?: string;
+    readonly nickname?: string;
+    readonly avatar?: string;
+}
+
 interface GameRequest {
     requestId: number;
     engineVersion: string;
     bundleUrl: string;
     scriptBundle?: string;
     roomSafeArea?: boolean;
+    loadParams?: GameLoadParams;
     md5Version?: string;
     scene: string;
 }
@@ -19,6 +41,28 @@ function send(event: string, data: object): void {
 /** Game components can subscribe here without replacing the single JSB callback. */
 export const hostEvents = new EventTarget();
 let currentRequestId = 0;
+let currentLoadParams: GameLoadParams | null = null;
+
+// Only traverse our own JSON.parse result. The scene and both event channels share this snapshot.
+function freezeLoadParams(params?: GameLoadParams | null): GameLoadParams | null {
+    if (!params || typeof params !== 'object') return null;
+    const pending: object[] = [params];
+    while (pending.length) {
+        const node = pending.pop()! as Record<string, unknown>;
+        for (const key of Object.keys(node)) {
+            const value = node[key];
+            if (value !== null && typeof value === 'object') pending.push(value);
+        }
+        Object.freeze(node);
+    }
+    return params;
+}
+
+/** Available during scene onLoad. Legacy launches have no explicit parameters. */
+export function getGameLoadParams(): GameLoadParams | null {
+    return currentLoadParams;
+}
+
 export function sendGameEvent(name: string, data: unknown): void {
     send('GAME_EVENT', { name, data, requestId: currentRequestId });
 }
@@ -118,6 +162,7 @@ export class Bootstrap extends Component {
         if (!NATIVE) return;
         this.stopped = true;
         currentRequestId = 0;
+        currentLoadParams = null;
         this.pending = null;
         if (native.bridge.onNative === this.receive) native.bridge.onNative = () => {};
         if (this.exitEvent) game.off(this.exitEvent, closeGame);
@@ -131,7 +176,10 @@ export class Bootstrap extends Component {
         if (event === 'HOST_EVENT') {
             try {
                 const message = JSON.parse(raw || '{}');
-                if (message.name === 'GAME_VIEW_INFO_CHANGED') {
+                if (message.name === 'GAME_LOAD_PARAMS') {
+                    currentLoadParams = freezeLoadParams(message.data);
+                    game.emit('GAME_LOAD_PARAMS', currentLoadParams);
+                } else if (message.name === 'GAME_VIEW_INFO_CHANGED') {
                     this.refreshSafeArea();
                     game.emit('GAME_VIEW_INFO_CHANGED', message.data);
                 }
@@ -227,6 +275,7 @@ export class Bootstrap extends Component {
             await new Promise<void>((resolve, reject) => {
                 director.runScene(scene, () => {
                     currentRequestId = requestId;
+                    currentLoadParams = freezeLoadParams(request.loadParams);
                     this.restoreResolution?.();
                     this.restoreResolution = undefined;
                     this.roomLayout = false;

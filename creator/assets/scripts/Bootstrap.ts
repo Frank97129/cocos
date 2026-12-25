@@ -1,5 +1,5 @@
 import { _decorator, AssetManager, assetManager, Canvas, Component, director, EventTarget, game, native,
-    ResolutionPolicy, SceneAsset, UITransform, view } from 'cc';
+    ResolutionPolicy, SafeArea, SceneAsset, UITransform, view, Widget } from 'cc';
 import { NATIVE } from 'cc/env';
 
 interface GameRequest {
@@ -7,6 +7,7 @@ interface GameRequest {
     engineVersion: string;
     bundleUrl: string;
     scriptBundle?: string;
+    roomSafeArea?: boolean;
     md5Version?: string;
     scene: string;
 }
@@ -101,6 +102,7 @@ export class Bootstrap extends Component {
     private active: AssetManager.Bundle | null = null;
     private exitEvent = '';
     private restoreResolution?: () => void;
+    private roomLayout = false;
     private pending: GameRequest | null = null;
     private loading = false;
     private stopped = false;
@@ -127,8 +129,14 @@ export class Bootstrap extends Component {
     private readonly receive = (event: string, raw?: string | null): void => {
         if (this.stopped) return;
         if (event === 'HOST_EVENT') {
-            try { hostEvents.emit('HOST_EVENT', JSON.parse(raw || '{}')); }
-            catch (error) { console.warn('Invalid HOST_EVENT', error); }
+            try {
+                const message = JSON.parse(raw || '{}');
+                if (message.name === 'GAME_VIEW_INFO_CHANGED') {
+                    this.refreshSafeArea();
+                    game.emit('GAME_VIEW_INFO_CHANGED', message.data);
+                }
+                hostEvents.emit('HOST_EVENT', message);
+            } catch (error) { console.warn('Invalid HOST_EVENT', error); }
             return;
         }
         if (event !== 'OPEN_GAME' && event !== 'SWITCH_GAME') return;
@@ -144,6 +152,37 @@ export class Bootstrap extends Component {
             send('GAME_ERROR', { requestId, message: String(error) });
         }
     };
+
+    // Expand the canvas under the room overlays. Only SafeArea nodes inset their content.
+    private setLayout(room: boolean, design?: { width: number, height: number }): void {
+        const { width, height } = view.getDesignResolutionSize();
+        if (!this.restoreResolution) {
+            const policy = view.getResolutionPolicy();
+            this.restoreResolution = () => view.setDesignResolutionSize(width, height, policy);
+        }
+        this.roomLayout = room;
+        const w = design?.width ?? width;
+        const h = design?.height ?? height;
+        const fill = h >= w ? ResolutionPolicy.FIXED_WIDTH : ResolutionPolicy.FIXED_HEIGHT;
+        view.setDesignResolutionSize(w, h, room ? fill : ResolutionPolicy.SHOW_ALL);
+    }
+
+    private refreshSafeArea(): void {
+        const scene = director.getScene();
+        if (!scene) return;
+        if (!this.roomLayout) this.setLayout(true);
+        // A seat or chat layout change need not resize the Android surface.
+        for (const area of scene.getComponentsInChildren(SafeArea)) {
+            area.symmetric = false;
+            if (!area.enabledInHierarchy) continue;
+            area.updateArea();
+            // Creator only invalidates ALWAYS widgets when a parent changes size.
+            for (const widget of area.node.getComponentsInChildren(Widget)) {
+                if (widget.node !== area.node && widget.enabledInHierarchy &&
+                    widget.alignMode === Widget.AlignMode.ON_WINDOW_RESIZE) widget.setDirty();
+            }
+        }
+    }
 
     // One director transition at a time. A newer selection supersedes any unfinished scene load.
     private async drain(): Promise<void> {
@@ -182,7 +221,7 @@ export class Bootstrap extends Component {
                 }, (error, asset) => error ? reject(error) : resolve(asset));
             });
             if (this.pending || this.stopped) return;
-            const size = request.scriptBundle
+            const size = request.scriptBundle || request.roomSafeArea
                 ? scene.scene?.getComponentInChildren(Canvas)?.node.getComponent(UITransform)?.contentSize.clone()
                 : undefined;
             await new Promise<void>((resolve, reject) => {
@@ -190,11 +229,16 @@ export class Bootstrap extends Component {
                     currentRequestId = requestId;
                     this.restoreResolution?.();
                     this.restoreResolution = undefined;
-                    if (size && size.width > 0 && size.height > 0) {
-                        const { width, height } = view.getDesignResolutionSize();
-                        const policy = view.getResolutionPolicy();
-                        this.restoreResolution = () => view.setDesignResolutionSize(width, height, policy);
-                        view.setDesignResolutionSize(size.width, size.height, ResolutionPolicy.SHOW_ALL);
+                    this.roomLayout = false;
+                    const design = size && size.width > 0 && size.height > 0 ? size : undefined;
+                    if (request.roomSafeArea) {
+                        // SafeArea.onEnable reads the native insets during scene activation.
+                        for (const area of scene.scene?.getComponentsInChildren(SafeArea) ?? []) {
+                            area.symmetric = false;
+                        }
+                        this.setLayout(true, design);
+                    } else if (design) {
+                        this.setLayout(false, design);
                     }
                 }, error => error ? reject(error) : resolve());
             });

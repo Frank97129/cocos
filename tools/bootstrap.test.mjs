@@ -49,7 +49,9 @@ test('exported launcher reads the splash flag before game.init and preserves Cre
   }
 });
 
-function launch({ config = {}, failImport = false } = {}) {
+function launch({ config = {}, failImport = false, design = { width: 720, height: 1280 }, areas = [] } = {}) {
+  let currentScene;
+  const atActivation = [];
   const messages = [];
   const bundles = new Map([['internal', {}]]);
   const released = [];
@@ -63,9 +65,13 @@ function launch({ config = {}, failImport = false } = {}) {
   const cc = {
     cclegacy: { _RF: { push() {}, pop() {} } },
     _decorator: { ccclass: () => type => type }, Component: class {}, EventTarget: EventEmitter, game: new EventEmitter(),
-    ResolutionPolicy: { SHOW_ALL: 'all' },
+    SafeArea: class {}, Widget: { AlignMode: { ON_WINDOW_RESIZE: 'resize' } },
+    ResolutionPolicy: { SHOW_ALL: 'all', FIXED_WIDTH: 'width', FIXED_HEIGHT: 'height' },
     view: {
-      getDesignResolutionSize: () => ({ width: 960, height: 640 }),
+      getDesignResolutionSize: () => {
+        const [width, height] = resolutions.at(-1) ?? [960, 640];
+        return { width, height };
+      },
       getResolutionPolicy: () => 'default',
       setDesignResolutionSize: (...args) => resolutions.push(args),
     },
@@ -80,14 +86,23 @@ function launch({ config = {}, failImport = false } = {}) {
       loadScene(scene, progress, complete) {
         sceneLoads.push({ name: this.name, progress, complete });
         progress(1, 2);
-        const contentSize = { clone: () => ({ width: 720, height: 1280 }) };
+        const contentSize = { clone: () => ({ ...design }) };
         const node = { getComponent: () => ({ contentSize }) };
-        setImmediate(() => complete(null, { scene: { getComponentInChildren: () => ({ node }) } }));
+        setImmediate(() => complete(null, { scene: {
+          getComponentInChildren: () => ({ node }),
+          getComponentsInChildren(type) { assert.equal(type, cc.SafeArea); return areas; },
+        } }));
       }
     } },
     director: {
       addPersistRootNode() {}, removePersistRootNode() {},
-      runScene(scene, before, done) { before(); done(null, scene); },
+      getScene: () => currentScene,
+      runScene(scene, before, done) {
+        before();
+        currentScene = scene.scene;
+        atActivation.push(areas.map(area => area.symmetric));
+        done(null, scene);
+      },
     },
     native: { bridge, fileUtils: {
       getWritablePath: () => '/data/user/0/unit/files/',
@@ -119,7 +134,7 @@ function launch({ config = {}, failImport = false } = {}) {
   const open = (requestId, payload) => bridge.onNative(requestId === 1 ? 'OPEN_GAME' : 'SWITCH_GAME',
     JSON.stringify({ requestId, scene: 'Start', engineVersion: '3.8.7', ...payload }));
   const request = (requestId, name) => open(requestId, { md5Version: 'abc', bundleUrl: directory + name });
-  return { bridge, api, messages, request, released, loader, cc, scripts, imports, open, installed, sceneLoads, resolutions };
+  return { bridge, api, messages, request, released, loader, cc, scripts, imports, open, installed, sceneLoads, resolutions, atActivation };
 }
 
 test('two games use only their installed scripts, reuse registered modules and switch exit handlers', async () => {
@@ -265,6 +280,55 @@ test('built Bootstrap mounts resources, relays events and releases old bundles',
   assert.deepEqual(messages.at(-1), ['CLOSE_GAME', { requestId: 2 }]);
   loader.onDestroy();
   assert.deepEqual(released, ['unit', 'next']);
+});
+
+test('room content uses independent edges before activation and refreshes without resizing the surface', async () => {
+  const updates = [];
+  const invalidated = [];
+  const widgets = ['resize', 'once', 'always', 'disabled'].map(mode => ({
+    alignMode: mode === 'disabled' ? 'resize' : mode, enabledInHierarchy: mode !== 'disabled',
+    node: {}, setDirty() { invalidated.push(mode); },
+  }));
+  const areas = [true, false].map(enabledInHierarchy => ({
+    enabledInHierarchy, symmetric: true, updateArea() { updates.push(this.enabledInHierarchy); },
+    node: { getComponentsInChildren: () => widgets },
+  }));
+  const { bridge, cc, api, open, loader, resolutions, atActivation } = launch({ areas });
+  open(1, { ...first, roomSafeArea: true });
+  await finish();
+  assert.deepEqual(atActivation, [[false, false]]);
+  assert.deepEqual(resolutions, [[720, 1280, 'width']]);
+  const pushed = [];
+  const events = [];
+  cc.game.on('GAME_VIEW_INFO_CHANGED', info => pushed.push(JSON.stringify(info)));
+  api.hostEvents.on('HOST_EVENT', event => events.push(event.name));
+  const info = { width: 1080, height: 2400, safeArea: { left: 30, top: 604, right: 42, bottom: 470 } };
+  const change = () => bridge.onNative('HOST_EVENT', JSON.stringify({ name: 'GAME_VIEW_INFO_CHANGED', data: info }));
+  change();
+  assert.deepEqual(pushed, [JSON.stringify(info)]);
+  info.safeArea.top = 720;
+  change();
+  assert.deepEqual(updates, [true, true]);
+  assert.deepEqual(invalidated, ['resize', 'resize']);
+  assert.deepEqual(events, ['GAME_VIEW_INFO_CHANGED', 'GAME_VIEW_INFO_CHANGED']);
+  assert.equal(resolutions.length, 1);
+  open(2, second);
+  await finish();
+  assert.deepEqual(resolutions.slice(1), [[960, 640, 'default'], [720, 1280, 'all']]);
+  loader.onDestroy();
+  change();
+  assert.equal(updates.length, 2);
+});
+
+test('first runtime inset update opts into full-room layout for a landscape game', async () => {
+  const { bridge, open, loader, resolutions } = launch({ design: { width: 1280, height: 720 } });
+  open(1, first);
+  await finish();
+  assert.deepEqual(resolutions, [[1280, 720, 'all']]);
+  bridge.onNative('HOST_EVENT', JSON.stringify({ name: 'GAME_VIEW_INFO_CHANGED',
+    data: { width: 1920, height: 1080, safeArea: { left: 26, top: 0, right: 17, bottom: 12 } } }));
+  assert.deepEqual(resolutions.at(-1), [1280, 720, 'height']);
+  loader.onDestroy();
 });
 
 test('host queries keep business ids separate from the current scene generation', async () => {

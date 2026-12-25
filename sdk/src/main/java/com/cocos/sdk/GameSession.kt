@@ -15,7 +15,7 @@ class GameSession internal constructor(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val host = WeakReference(activity)
-    private val container = GameContainer(main, ::start, ::suspendForView)
+    private val container = GameContainer(main, ::start, ::suspendForView, ::measureGameView)
     private var lifetime: CocosSdk.HostObserver? = null
     private var listener: GameListener? = listener
     private var events: Events? = null
@@ -24,6 +24,10 @@ class GameSession internal constructor(
     private var active: GameConfig? = null
     private var roomInfo: String? = null
     private var muted: Boolean? = null
+    private var requestedArea: GameSafeArea? = null
+    // JNI reads the immutable snapshot from the game thread, never the Android View.
+    @Volatile internal var viewInfo: GameViewInfo? = null
+        private set
     private var epoch = 0L
     private val publishState = Runnable {
         if (state == GameState.IDLE && lastOwner != CocosSdk.generation) return@Runnable
@@ -82,6 +86,33 @@ class GameSession internal constructor(
         }
         roomInfo = snapshot
         return true
+    }
+
+    /**
+     * Enable full-room rendering and inset only the game's SafeArea content. Pass physical
+     * pixels relative to the game view, including any desired system insets. Call again
+     * when room overlays move. A no-argument call clears the distances.
+     */
+    fun setSafeArea(left: Int = 0, top: Int = 0, right: Int = 0, bottom: Int = 0): Boolean {
+        if (!usable() || left < 0 || top < 0 || right < 0 || bottom < 0) return false
+        val next = GameSafeArea(left, top, right, bottom)
+        if (requestedArea == next) return true
+        requestedArea = next
+        viewInfo?.let { updateViewInfo(it.width, it.height) }
+        return true
+    }
+
+    private fun measureGameView(view: FrameLayout) {
+        if (events == null) return
+        // The MATCH_PARENT render child occupies the padded container's content box.
+        val width = view.width - view.paddingLeft - view.paddingRight
+        val height = view.height - view.paddingTop - view.paddingBottom
+        if (width > 0 && height > 0) updateViewInfo(width, height)
+    }
+
+    private fun updateViewInfo(width: Int, height: Int) {
+        viewInfo = GameViewInfo(width, height, requestedArea?.fit(width, height) ?: GameSafeArea())
+        events?.publishViewInfo()
     }
 
     fun open(gameData: JSONObject): Boolean = openData { gameData }
@@ -169,6 +200,7 @@ class GameSession internal constructor(
         if (state == GameState.RELEASED) return
         listener = null
         roomInfo = null
+        requestedArea = null
         reset(notify = false)
         container.bind(null)
         host.clear()
@@ -193,6 +225,7 @@ class GameSession internal constructor(
     private fun stopRuntime() {
         val old = events
         events = null
+        viewInfo = null
         currentGame = null
         submitted = null
         active = null
@@ -212,6 +245,7 @@ class GameSession internal constructor(
         val activity = host.get() ?: return
         val callbacks = Events()
         events = callbacks
+        measureGameView(view)
         submitted = config
         state = GameState.RESOLVING
         if (!runtime.start(activity, view, config, callbacks)) {
@@ -240,6 +274,16 @@ class GameSession internal constructor(
     private inner class Events : SessionEvents {
         // Components may ask for data in onLoad(), before the bridge allows HOST_EVENT.
         val pendingQueries = ArrayDeque<HostQuery>()
+        override val roomSafeArea get() = requestedArea != null
+        private var deliveredViewInfo: GameViewInfo? = null
+
+        fun publishViewInfo() {
+            if (!roomSafeArea || events !== this || state != GameState.READY) return
+            val info = viewInfo ?: return
+            if (info != deliveredViewInfo && runtime.send("GAME_VIEW_INFO_CHANGED", info.toJson())) {
+                deliveredViewInfo = info
+            }
+        }
 
         override fun onStateChanged(state: GameState) {
             if (events !== this) return
@@ -262,6 +306,8 @@ class GameSession internal constructor(
                 return
             }
             state = GameState.READY
+            deliveredViewInfo = null
+            publishViewInfo()
             listener?.onReady(game)
             while (pendingQueries.isNotEmpty() && events === this && state == GameState.READY) {
                 answer(game, pendingQueries.removeFirst())
@@ -284,7 +330,7 @@ class GameSession internal constructor(
         private fun answer(game: Game, query: HostQuery) {
             if (!usable()) return
             val token = epoch
-            val response = query.reply(game, roomInfo, CocosSdk.options)
+            val response = query.reply(game, roomInfo, CocosSdk.options, viewInfo)
             // A provider may have closed the room or selected another game synchronously.
             if (events !== this || token != epoch || state != GameState.READY || !usable()) return
             if (!runtime.send(query.name, response)) runtime.send(query.name, query.error("RESPONSE_TOO_LARGE"))
@@ -317,6 +363,7 @@ class GameSession internal constructor(
                 submitted = active
                 desired = active
                 state = GameState.READY
+                publishViewInfo()
             }
             listener?.let(notify)
         }
@@ -327,7 +374,9 @@ class GameSession internal constructor(
     }
 }
 
-internal interface SessionEvents : GameListener
+internal interface SessionEvents : GameListener {
+    val roomSafeArea: Boolean get() = false
+}
 
 internal interface SessionRuntime {
     fun start(activity: Activity, view: FrameLayout, config: GameConfig, events: SessionEvents): Boolean

@@ -27,6 +27,7 @@ class GameBridgeTest {
         repeat(2) { bridge.receive("READY", "{}") }
         val (event, payload) = sent.single()
         assertEquals("OPEN_GAME", event)
+        assertFalse(payload.has("roomSafeArea"))
         assertEquals("abc", payload.getString("md5Version"))
         assertEquals(File("first").absolutePath, payload.getString("bundleUrl"))
         assertFalse(bridge.begin(second))
@@ -51,6 +52,21 @@ class GameBridgeTest {
         bridge.receive("CLOSE_GAME", "{}")
         assertFalse(bridge.send("ping", null))
         assertEquals(listOf("42", "first", "pong=17", "second", "close"), received)
+    }
+
+    @Test fun roomLayoutIsSelectedBeforeOpeningAndSwitchingScenes() {
+        val owner = object : SessionEvents, GameListener by listener {
+            override val roomSafeArea = true
+        }
+        val bridge = GameBridge(owner, { event, json -> sent.add(event to JSONObject(json)) }, {}, {})
+        bridge.receive("READY", null)
+        bridge.begin(first)
+        bridge.installed(File("first").absoluteFile)
+        bridge.receive("GAME_READY", """{"requestId":1}""")
+        bridge.begin(second)
+        bridge.installed(File("second").absoluteFile)
+        assertEquals(listOf("OPEN_GAME", "SWITCH_GAME"), sent.map { it.first })
+        assertTrue(sent.all { it.second.getBoolean("roomSafeArea") })
     }
 
     @Test fun failedSwitchKeepsPreviousSceneAndAllowsRetry() {

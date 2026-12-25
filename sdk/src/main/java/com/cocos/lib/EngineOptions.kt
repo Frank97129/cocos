@@ -2,7 +2,8 @@ package com.cocos.lib
 
 import com.cocos.sdk.CocosSdk
 
-/** Called via JSB reflection before Creator initializes either Android launch mode. */
+/** Called from the Creator launcher and Android engine helper. */
 internal object EngineOptions {
+    @JvmStatic fun getSafeArea(): FloatArray = CocosSdk.embeddedSafeArea()
     @JvmStatic fun showSplashScreen(): Boolean = CocosSdk.options.showSplashScreen
 }

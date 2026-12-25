@@ -20,10 +20,12 @@ object CocosSdk {
     @Volatile internal var options = SdkOptions()
         private set
     private var session: Session? = null
-    private var selected: GameSession? = null
+    @Volatile private var selected: GameSession? = null
     private var pendingClose: GameListener? = null
     internal var generation = 0L
         private set
+
+    internal fun embeddedSafeArea(): FloatArray = selected?.viewInfo?.safeArea?.nativeEdges() ?: FloatArray(4)
 
     private fun ui() = check(Looper.myLooper() == Looper.getMainLooper()) { "Call on the Android main thread" }
 

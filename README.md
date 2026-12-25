@@ -2,7 +2,7 @@
 
 Kotlin · Android 8.0+（API 26）· `arm64-v8a` · Creator 3.8.7
 
-**1.5.1** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
+**1.6.0** 内置 Cocos 运行时、Android 桥和启动场景。宿主传入一条游戏 JSON 地址，SDK 下载该版本的脚本和资源，按文件检查大小和 SHA-256，安装到应用私有目录后加载场景。新增兼容的游戏只需要发布服务器文件。AAR 不含各款游戏的脚本。
 
 ## 用一个 JSON 地址打开游戏
 
@@ -27,6 +27,64 @@ session.release()                  // 离开房间
 ```
 
 宿主用专用的 `FrameLayout` 决定显示位置和大小。需要铺满房间时设置宽高为 `match_parent`，将游戏容器放在背景之后、座位和聊天之前。打开操作异步完成，通过 `onProgress`、`onReady`、`onGameDataError`、`onManifestError` 和 `onError` 接收结果。活动会话内连续传同一地址会去重，发布新版本时可更换 URL 或加版本查询参数。重新打开时需联网获取配置，校验通过的本地文件会复用。
+
+### 语聊房全屏游戏与四边安全距离
+
+从 1.6.0 起，宿主可在当前房间的 `GameSession` 上设置安全距离。将专用的 `gameContainer` 设为全屏、无 padding，放在麦位和公屏下层。SDK 保持渲染画面和触摸坐标覆盖整个容器。游戏背景可延伸到麦位和聊天背后，交互内容按安全区布局。游戏 JSON 保持原有七个字段。
+
+```kotlin
+val session = CocosSdk.createSession(activity, gameContainer, listener)
+val density = gameContainer.resources.displayMetrics.density
+fun dp(value: Int) = (value * density + 0.5f).toInt()
+
+// 示例尺寸。建议在房间完成布局后按实际遮挡范围设置。
+session.setSafeArea(left = dp(12), top = dp(208), right = dp(12), bottom = dp(160))
+session.openUrl(gameJsonUrl)
+```
+
+四个参数是相对游戏画面四条边向内的距离，单位均为 **px**。每次调用替换全部四边，省略的边为 0。系统栏、刘海和业务控件的遮挡由宿主一起计算，重叠部分只计一次。建议先设置再打开游戏，确保首帧适配。麦位展开、公屏收起或屏幕方向变化时，在布局完成后再次调用，无需重新打开游戏。例如，下面的示例假定麦位和公屏可见，且游戏容器无 padding。
+
+```kotlin
+fun updateRoomInsets() {
+    val surface = IntArray(2)
+    val seat = IntArray(2)
+    val chat = IntArray(2)
+    gameContainer.getLocationInWindow(surface)
+    lastSeat.getLocationInWindow(seat)
+    chatList.getLocationInWindow(chat)
+    session.setSafeArea(
+        left = dp(12),
+        top = (seat[1] + lastSeat.height - surface[1]).coerceAtLeast(0),
+        right = dp(12),
+        bottom = (surface[1] + gameContainer.height - chat[1]).coerceAtLeast(0)
+    )
+}
+```
+
+隐藏某个控件后请去掉它的遮挡值。公屏若有自动避让功能，请使用实际玩法区或独立锚点，避免用全屏游戏容器底边定位公屏。
+
+- 在主线程调用。负数或会话已释放时返回 `false`。容器缩小时，SDK 优先保留左、上并限制四边，保证至少剩余 1 × 1 px，容器恢复后重新使用传入值。若房间没有足够空间，宿主应调整遮挡控件。
+- SDK 自动监听游戏容器尺寸，宿主负责报告麦位、公屏等其他控件的位置变化。同房间切换游戏和重新绑定容器保留设置，离房 `release()` 清空。调用 `session.setSafeArea()` 清零四边并保留全屏适配。从未调用时沿用原有显示策略。
+
+**Creator 场景布局**
+
+```text
+Canvas
+├─ Background     Widget 四边贴齐 Canvas，背景铺满
+└─ Content        SafeArea + Widget
+   ├─ Board       相对 Content 居中并等比适配
+   └─ Controls    Widget 相对 Content 对齐
+```
+
+在 Canvas 直属的内容节点上挂 Creator 自带的 `SafeArea`，关闭 `Symmetric`。运行时创建的预制体和后续场景也请这样设置。背景放在同级。SDK 按竖版设计定宽、横版设计定高，让 Canvas 适应整个游戏画面。启动场景会对当前场景的 SafeArea 组件关闭对称处理，并在安全距离变化时刷新。内容下的 Widget 可用默认的 `ON_WINDOW_RESIZE` 或 `ALWAYS` 模式，`ONCE` 只在初次布局时对齐。普通布局无需额外发送查询。安全区只改变内容节点的布局范围，固定尺寸的子节点仍需用 Widget、Layout 或游戏自己的等比缩放逻辑适配，不要在外层容器或子节点重复扣边距。
+
+自定义布局可以用 `sys.getSafeAreaRect(false)` 获取以左下为原点的 Creator 设计坐标。需要原始物理像素时，可在游戏组件的 `onEnable` 注册 `game.on('GAME_VIEW_INFO_CHANGED', this.onViewInfo, this)`，在 `onDisable` 对应解除。启用安全区后，每个场景就绪时和有效尺寸或距离变化时各推送最新快照。已有的 `hostEvents` 通道也能收到同名消息，选择一种监听即可。示例数据如下。
+
+```json
+{"width":1080,"height":2400,"safeArea":{"left":36,"top":624,"right":36,"bottom":480}}
+```
+
+其中可用宽高为 `width - left - right` 和 `height - top - bottom`，示例为 1008 × 1296 px。需要主动读取时可用下文的 `GET_GAME_VIEW_INFO`，返回同样的快照。
 
 ### 服务端文件
 
@@ -101,7 +159,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.frank97129:cocos-sdk:1.5.1")
+    implementation("io.github.frank97129:cocos-sdk:1.6.0")
 }
 ```
 
@@ -204,7 +262,7 @@ private fun leaveRoom() {
 
 ### 从旧版本升级
 
-1.3.0 的 `session.open(GameConfig("slot", url))`、`switchGame(config)` 等源码可继续使用。升级时请重新编译依赖 SDK 的模块。1.4.0 开始 GameSession 自动处理下方五个保留事件名，原先自行处理这些同名事件的宿主需迁移到对应配置。
+1.3.0 的 `session.open(GameConfig("slot", url))`、`switchGame(config)` 等源码可继续使用。升级时请重新编译依赖 SDK 的模块。1.4.0 开始 GameSession 自动处理宿主查询，1.6.0 新增查询 `GET_GAME_VIEW_INFO` 和通知 `GAME_VIEW_INFO_CHANGED`，请避免将这些名称用于其他业务。
 
 原来的 `CocosSdk.openIn(activity, container, config, listener)`、`CocosSdk.switchGame(next, listener)`、`CocosSdk.close(listener)` 仍可使用，需要已挂载的容器和每次进房独立的监听器。使用 GameSession 后请在对应会话上操作，避免和全局接口混用。全屏入口仍为 `CocosSdk.open(activity, config, listener)`。
 
@@ -221,11 +279,12 @@ CocosSdk.init(application = this, options = SdkOptions(
 ))
 ```
 
-游戏组件通过 Bootstrap 导出的 `sendGameEvent` 发起查询。SDK 使用同名 `HOST_EVENT` 回复。只有以下五个名称由 GameSession 自动处理，其他业务消息继续交给 `listener.onEvent`。
+游戏组件通过 Bootstrap 导出的 `sendGameEvent` 发起查询。SDK 使用同名 `HOST_EVENT` 回复。以下六个查询由 GameSession 自动处理，其他业务消息继续交给 `listener.onEvent`。
 
 | 事件名 | 成功时的 `data.value` |
 | --- | --- |
 | `GET_GAME_INFO` | 当前已加载游戏的 `id`、`title`、`version`、`scene`、`engineVersion` |
+| `GET_GAME_VIEW_INFO` | 游戏画面的 `width`、`height` 和 `safeArea`，单位 px。未设置时四边均为 0 |
 | `GET_USER_INFO` | `getUserInfo` 返回的公开用户字段 |
 | `GET_ROOM_INFO` | 当前 `session.setRoomInfo(json)` 保存的快照，最多 60,000 个字符。传 null 清空，离房 release 时自动清空 |
 | `GET_ENV` | `getEnv` 返回的环境名 |

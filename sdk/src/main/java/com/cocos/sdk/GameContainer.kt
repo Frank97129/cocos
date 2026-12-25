@@ -10,12 +10,16 @@ import java.lang.ref.WeakReference
 internal class GameContainer(
     private val main: Handler,
     private val ready: (FrameLayout) -> Unit,
-    private val detached: () -> Unit
+    private val detached: () -> Unit,
+    private val resized: (FrameLayout) -> Unit
 ) : View.OnAttachStateChangeListener, ViewTreeObserver.OnGlobalLayoutListener {
     private var target = WeakReference<FrameLayout>(null)
     private var observer: ViewTreeObserver? = null
     private var watching = false
     private var posted = false
+    private val layoutListener = View.OnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+        if (watching && view === target.get()) resized(view as FrameLayout)
+    }
     private val start = Runnable {
         posted = false
         val view = target.get() ?: return@Runnable
@@ -37,12 +41,14 @@ internal class GameContainer(
         if (watching) return
         watching = true
         view.addOnAttachStateChangeListener(this)
+        view.addOnLayoutChangeListener(layoutListener)
         if (view.isAttachedToWindow) onViewAttachedToWindow(view)
     }
 
     fun stop() {
         watching = false
         target.get()?.removeOnAttachStateChangeListener(this)
+        target.get()?.removeOnLayoutChangeListener(layoutListener)
         stopLayoutObserver()
     }
 

@@ -12,11 +12,12 @@ internal class HostQuery(val name: String, data: Any?) {
     fun error(code: String): JSONObject = JSONObject()
         .put("requestId", id).put("ok", false).put("error", code)
 
-    fun reply(game: Game, room: String?, options: SdkOptions): JSONObject {
+    fun reply(game: Game, room: String?, options: SdkOptions, viewInfo: GameViewInfo?): JSONObject {
         val value = try {
             when (name) {
                 "GET_GAME_INFO" -> JSONObject().put("id", game.id).put("title", game.title)
                     .put("version", game.version).put("scene", game.scene).put("engineVersion", ENGINE)
+                "GET_GAME_VIEW_INFO" -> viewInfo?.toJson()
                 "GET_USER_INFO" -> options.getUserInfo?.invoke()
                 "GET_ROOM_INFO" -> room?.let { JSONObject(it) }
                 "GET_ENV" -> options.getEnv?.invoke()
@@ -30,6 +31,6 @@ internal class HostQuery(val name: String, data: Any?) {
     }
 
     companion object {
-        val names = setOf("GET_GAME_INFO", "GET_USER_INFO", "GET_ROOM_INFO", "GET_ENV", "GET_LANGUAGE")
+        val names = setOf("GET_GAME_INFO", "GET_GAME_VIEW_INFO", "GET_USER_INFO", "GET_ROOM_INFO", "GET_ENV", "GET_LANGUAGE")
     }
 }

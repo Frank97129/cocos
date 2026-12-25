@@ -84,6 +84,7 @@ internal class GameBridge(
             .put("md5Version", game.md5Version)
             .put("scene", game.scene)
         if (game.hasGameScript) payload.put("scriptBundle", game.id)
+        if ((listener as? SessionEvents)?.roomSafeArea == true) payload.put("roomSafeArea", true)
         sent = true
         loading(true)
         dispatch(if (active == null) "OPEN_GAME" else "SWITCH_GAME", payload.toString())

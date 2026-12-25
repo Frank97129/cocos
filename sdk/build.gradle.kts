@@ -48,7 +48,7 @@ val prepareEngine by tasks.registering(Sync::class) {
                     .replace("public static void setKeepScreenOn(boolean keepScreenOn) {",
                         "public static void setKeepScreenOn(boolean keepScreenOn) { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return;")
                     .replace("public static float[] getSafeArea() {",
-                        "public static float[] getSafeArea() { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return new float[4];")
+                        "public static float[] getSafeArea() { if (!(GlobalObject.getActivity() instanceof CocosActivity)) return EngineOptions.getSafeArea();")
             }
         }
         filesMatching("**/Utils.java") {
@@ -132,7 +132,8 @@ tasks.withType<com.android.build.gradle.tasks.BundleAar>().configureEach {
         check(library.isFile && bootstrap.resolve("main.js").isFile &&
             bootstrap.resolve("application.js").readText().contains("showSplashScreen") &&
             bootstrap.resolve("assets/main/index.js").readText().let {
-                it.contains("OPEN_GAME") && it.contains("scriptBundle") && it.contains("Missing local bundle script")
+                it.contains("OPEN_GAME") && it.contains("scriptBundle") && it.contains("Missing local bundle script") &&
+                    it.contains("roomSafeArea") && it.contains("GAME_VIEW_INFO_CHANGED")
             }) {
             "Export the Creator Bootstrap and run tools/build-native.ps1 before packaging"
         }
